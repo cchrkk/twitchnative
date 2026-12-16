@@ -62,7 +62,9 @@ struct TickerItem {
 struct TickerCache {
     sig: u64,
     initialized: bool,
-    seen: usize,
+    /// Key of the last chat entry already queued in the ticker. Tracked by identity,
+    /// not by index: the chat history is capped and drains from the front, so an
+    /// index would drift and reset the whole ticker on every new message.
     last_key: String,
     items: std::collections::VecDeque<TickerItem>,
     last_ms: u32,
@@ -70,7 +72,7 @@ struct TickerCache {
 
 impl Default for TickerCache {
     fn default() -> Self {
-        TickerCache { sig: 0, initialized: false, seen: 0, last_key: String::new(), items: Default::default(), last_ms: 0 }
+        TickerCache { sig: 0, initialized: false, last_key: String::new(), items: Default::default(), last_ms: 0 }
     }
 }
 
@@ -113,27 +115,40 @@ fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Setti
     if sig != cache.sig {
         cache.sig = sig;
         cache.initialized = false;
-        cache.seen = 0;
         cache.last_key.clear();
         cache.items.clear();
         cache.last_ms = 0;
     }
     let entries = &chat.entries;
-    if cache.seen > 0 {
-        let ok = entries.len() >= cache.seen && ticker_entry_key(&entries[cache.seen - 1]) == cache.last_key;
-        if !ok {
-            cache.initialized = false;
-            cache.seen = 0;
-            cache.last_key.clear();
-            cache.items.clear();
-        }
-    }
     if entries.is_empty() {
         cache.initialized = false;
-        cache.seen = 0;
         cache.last_key.clear();
         cache.items.clear();
         return;
+    }
+    if cache.initialized {
+        // Queue only the entries after the last one already queued. Searching by key
+        // (from the newest end) stays correct when the capped history drains old
+        // entries from the front or a single entry is removed by a clear-message.
+        match entries.iter().rposition(|e| ticker_entry_key(e) == cache.last_key) {
+            Some(idx) => {
+                for e in &entries[idx + 1..] {
+                    let mut it = ticker_item(e, s, m);
+                    let tail = cache.items.back().map(|b| b.x + b.width).unwrap_or(0.0);
+                    it.x = if cache.items.is_empty() { 1920.0 } else { 1920.0_f32.max(tail + TICKER_GAP) };
+                    cache.items.push_back(it);
+                }
+                if idx + 1 < entries.len() {
+                    cache.last_key = ticker_entry_key(entries.last().unwrap());
+                }
+            }
+            None => {
+                // The queued history was replaced (new channel/playback): start over.
+                cache.initialized = false;
+                cache.last_key.clear();
+                cache.items.clear();
+            }
+        }
     }
     if !cache.initialized {
         // Recent messages, laid out as one line ending at the right edge of the screen; it then
@@ -157,16 +172,6 @@ fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Setti
             cache.items.push_back(it);
         }
         cache.initialized = true;
-        cache.seen = entries.len();
-        cache.last_key = ticker_entry_key(entries.last().unwrap());
-    } else if entries.len() > cache.seen {
-        for i in cache.seen..entries.len() {
-            let mut it = ticker_item(&entries[i], s, m);
-            let tail = cache.items.back().map(|b| b.x + b.width).unwrap_or(0.0);
-            it.x = if cache.items.is_empty() { 1920.0 } else { 1920.0_f32.max(tail + TICKER_GAP) };
-            cache.items.push_back(it);
-        }
-        cache.seen = entries.len();
         cache.last_key = ticker_entry_key(entries.last().unwrap());
     }
     while cache.items.len() > TICKER_MAX_ITEMS {
@@ -1208,5 +1213,41 @@ mod tests {
         assert!(joined.contains(&pasta), "the long word must be laid out in full");
         assert!(joined.contains("tail words"), "words after the long word must survive");
         assert!(pe.height > 60.0, "the message must occupy several lines");
+    }
+
+    #[test]
+    fn ticker_appends_without_resetting_when_the_history_drains() {
+        let s = Settings::default();
+        let msg = |id: u32| ChatEntry::Msg {
+            id: id.to_string(),
+            login: "viewer".into(),
+            name: "viewer".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text(format!("m{id}"))],
+            ts_ms: 0,
+            action: false,
+            notice: false,
+        };
+        let mut chat = crate::store::ChatView::default();
+        // Past the 250-entry cap: every push drains the oldest entry from the front.
+        for i in 0..260 {
+            chat.push(msg(i));
+        }
+        let mut cache = TickerCache::default();
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        let n = cache.items.len();
+        let first_x = cache.items.front().unwrap().x;
+        assert!(n >= 2, "ticker should start with the recent messages queued");
+
+        chat.push(msg(260));
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        assert_eq!(cache.items.len(), n + 1, "the new message must append, not reset the ticker");
+        assert_eq!(cache.items.front().unwrap().x, first_x, "queued messages must not jump position");
+
+        chat.push(msg(261));
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        assert_eq!(cache.items.len(), n + 2);
+        assert_eq!(cache.items.front().unwrap().x, first_x);
     }
 }

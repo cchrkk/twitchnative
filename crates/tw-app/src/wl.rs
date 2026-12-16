@@ -1,0 +1,254 @@
+//! Wayland surface handling and the LS2 pump, adapted from plx-native's `src/system.rs`
+//! (GPL-3.0-or-later). The UI plane must have an empty opaque region, or the compositor treats it
+//! as opaque and the video plane beneath it never shows.
+
+use crate::sdl;
+use plx_base::eventlog::log;
+use std::os::raw::{c_int, c_uint, c_void};
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+extern "C" {
+    fn wl_proxy_marshal(proxy: *mut c_void, opcode: c_uint, ...);
+    fn g_main_context_pending(ctx: *mut c_void) -> c_int;
+    fn g_main_context_iteration(ctx: *mut c_void, may_block: c_int) -> c_int;
+}
+
+const WL_SURFACE_SET_OPAQUE_REGION: c_uint = 4;
+const SDL_SYSWM_WAYLAND: i32 = 6;
+
+static SURFACE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static DISPLAY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Marks the whole surface non-opaque. Takes effect at the next buffer commit (the GL swap).
+pub fn clear_opaque_region() {
+    let s = SURFACE.load(Ordering::Relaxed);
+    if !s.is_null() {
+        unsafe { wl_proxy_marshal(s, WL_SURFACE_SET_OPAQUE_REGION, std::ptr::null_mut::<c_void>()) };
+    }
+}
+
+/// Drops the borrowed Wayland handles (the app is going to the background).
+pub fn release() -> bool {
+    let had = !SURFACE.swap(std::ptr::null_mut(), Ordering::Relaxed).is_null();
+    DISPLAY.store(std::ptr::null_mut(), Ordering::Relaxed);
+    if had {
+        log("wl: released borrowed Wayland handles");
+    }
+    had
+}
+
+/// Reads wl_display / wl_surface out of SDL_SysWMinfo. The version handshake must use the RUNTIME
+/// SDL version (SDL >= 2.0.6 refuses older callers), and the buffer is over-allocated because LG's
+/// fork writes more than upstream headers declare.
+pub fn grab(win: *mut c_void) {
+    release();
+    // Aligned like the C struct SDL writes into (ints and pointers), not like a byte array.
+    #[repr(C, align(8))]
+    struct WmInfo([u8; 512]);
+    let mut wm = WmInfo([0; 512]);
+    let info = &mut wm.0;
+    unsafe {
+        sdl::SDL_GetVersion(info.as_mut_ptr());
+        let ok = sdl::SDL_GetWindowWMInfo(win, info.as_mut_ptr() as *mut c_void);
+        let subsystem = i32::from_ne_bytes(info[4..8].try_into().unwrap());
+        if ok != 0 && subsystem == SDL_SYSWM_WAYLAND {
+            let p = info.as_ptr().add(8) as *const *mut c_void;
+            let display = p.read_unaligned();
+            let surface = p.add(1).read_unaligned();
+            if !display.is_null() && !surface.is_null() {
+                DISPLAY.store(display, Ordering::Relaxed);
+                SURFACE.store(surface, Ordering::Relaxed);
+            }
+        }
+        // The framebuffer's alpha: without it a clear to alpha 0 is no hole for the video plane.
+        let mut alpha: c_int = -1;
+        sdl::glGetIntegerv(sdl::GL_ALPHA_BITS, &mut alpha);
+        log(&format!(
+            "wl: sdl={}.{}.{} wm_ok={ok} subsystem={subsystem} surface={:p} alpha_bits={alpha}",
+            info[0],
+            info[1],
+            info[2],
+            SURFACE.load(Ordering::Relaxed)
+        ));
+        if SURFACE.load(Ordering::Relaxed).is_null() {
+            log("wl: NO wl_surface: the UI plane cannot be made transparent; video would play invisibly beneath it");
+        }
+    }
+    clear_opaque_region();
+}
+
+/// Whether the compositor offers `text_model_factory`, the TV keyboard's Wayland interface.
+/// LG's SDL opens the keyboard (`SDL_StartTextInput` -> `WebOSShowScreenKeyboard`) through it
+/// WITHOUT checking it was bound: its per-seat record is `malloc`ed and never cleared, and the
+/// factory field is set only when the registry announces the global. On a TV that does not (webOS
+/// 26, #49) SDL hands that uncleared field to `wl_proxy_get_user_data` and the app crashes
+/// (SIGSEGV). Asked once, on a queue of our own so SDL's events are not dispatched from here;
+/// `true` when it cannot be asked (no display yet, an old libwayland), as before.
+pub fn has_text_model() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&a) = ANSWER.get() {
+        return a;
+    }
+    let display = DISPLAY.load(Ordering::Relaxed);
+    if display.is_null() {
+        return true;
+    }
+    let found = unsafe { registry_has(display, c"text_model_factory") };
+    log(&format!("wl: text_model_factory {}", match found {
+        Some(true) => "offered",
+        Some(false) => "NOT offered: the TV keyboard stays closed (Search uses twitchnative's keys)",
+        None => "unknown",
+    }));
+    let a = found.unwrap_or(true);
+    let _ = ANSWER.set(a);
+    a
+}
+
+/// `SDL_StartTextInput`, with LG's SDL made to wait for the keyboard's Wayland globals.
+///
+/// `WebOSShowScreenKeyboard` `malloc`s its per-seat record on the first open of a run without
+/// clearing it, asks for a registry, calls `wl_display_dispatch` once and then uses the record's
+/// `text_model_factory` and `wl_seat` fields. When other events are already queued (a video just
+/// closed, the pointer moving) that one dispatch returns before the registry's globals arrive, the
+/// fields still hold old heap bytes, and the app crashes (SIGSEGV in libwayland, seen on the C3).
+/// SDL calls libwayland through exported pointers, so `WAYLAND_wl_display_dispatch` points at
+/// `wl_display_roundtrip` for this one call: the roundtrip returns only once everything sent before
+/// it, the globals included, has been dispatched. Where either symbol is missing, the plain call.
+pub fn start_text_input() {
+    type DispatchFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    let slot = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"WAYLAND_wl_display_dispatch".as_ptr()) } as *mut Option<DispatchFn>;
+    let roundtrip = wl_sym::<DispatchFn>(c"wl_display_roundtrip");
+    match (slot.is_null(), roundtrip) {
+        (false, Some(rt)) => unsafe {
+            let old = slot.read();
+            slot.write(Some(rt));
+            sdl::SDL_StartTextInput();
+            slot.write(old);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| log("wl: the TV keyboard opens after a roundtrip (LG's SDL keyboard race)"));
+        },
+        _ => unsafe { sdl::SDL_StartTextInput() },
+    }
+}
+
+fn wl_sym<T>(name: &std::ffi::CStr) -> Option<T> {
+    let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    (!p.is_null()).then(|| unsafe { std::mem::transmute_copy(&p) })
+}
+
+#[repr(C)]
+struct RegistryListener {
+    global: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const std::ffi::c_char, u32),
+    global_remove: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+}
+
+struct Lookup {
+    want: &'static std::ffi::CStr,
+    found: bool,
+}
+
+unsafe extern "C" fn on_global(data: *mut c_void, _reg: *mut c_void, _name: u32, iface: *const std::ffi::c_char, _ver: u32) {
+    let l = &mut *(data as *mut Lookup);
+    if !iface.is_null() && std::ffi::CStr::from_ptr(iface) == l.want {
+        l.found = true;
+    }
+}
+
+unsafe extern "C" fn on_global_remove(_data: *mut c_void, _reg: *mut c_void, _name: u32) {}
+
+static LISTENER: RegistryListener = RegistryListener { global: on_global, global_remove: on_global_remove };
+
+/// Whether the registry announces `iface`: a registry of our own on a private event queue, one
+/// roundtrip. `None` when this libwayland lacks the calls (proxy wrappers came in 1.11).
+unsafe fn registry_has(display: *mut c_void, iface: &'static std::ffi::CStr) -> Option<bool> {
+    type Ptr = *mut c_void;
+    let create_queue = wl_sym::<unsafe extern "C" fn(Ptr) -> Ptr>(c"wl_display_create_queue")?;
+    let destroy_queue = wl_sym::<unsafe extern "C" fn(Ptr)>(c"wl_event_queue_destroy")?;
+    let wrap = wl_sym::<unsafe extern "C" fn(Ptr) -> Ptr>(c"wl_proxy_create_wrapper")?;
+    let unwrap = wl_sym::<unsafe extern "C" fn(Ptr)>(c"wl_proxy_wrapper_destroy")?;
+    let set_queue = wl_sym::<unsafe extern "C" fn(Ptr, Ptr)>(c"wl_proxy_set_queue")?;
+    let construct = wl_sym::<unsafe extern "C" fn(Ptr, u32, *const c_void, ...) -> Ptr>(c"wl_proxy_marshal_constructor")?;
+    let add_listener = wl_sym::<unsafe extern "C" fn(Ptr, *const c_void, Ptr) -> c_int>(c"wl_proxy_add_listener")?;
+    let roundtrip = wl_sym::<unsafe extern "C" fn(Ptr, Ptr) -> c_int>(c"wl_display_roundtrip_queue")?;
+    let destroy = wl_sym::<unsafe extern "C" fn(Ptr)>(c"wl_proxy_destroy")?;
+    let registry_iface = libc::dlsym(libc::RTLD_DEFAULT, c"wl_registry_interface".as_ptr());
+    if registry_iface.is_null() {
+        return None;
+    }
+    let queue = create_queue(display);
+    if queue.is_null() {
+        return None;
+    }
+    let wrapper = wrap(display);
+    if wrapper.is_null() {
+        destroy_queue(queue);
+        return None;
+    }
+    set_queue(wrapper, queue);
+    // wl_display.get_registry (opcode 1); the registry inherits the wrapper's queue.
+    let registry = construct(wrapper, 1, registry_iface, std::ptr::null_mut::<c_void>());
+    let mut lookup = Lookup { want: iface, found: false };
+    let answer = if registry.is_null() {
+        None
+    } else {
+        add_listener(registry, &LISTENER as *const RegistryListener as *const c_void, &mut lookup as *mut Lookup as Ptr);
+        let ok = roundtrip(display, queue) >= 0;
+        destroy(registry);
+        ok.then_some(lookup.found)
+    };
+    unwrap(wrapper);
+    destroy_queue(queue);
+    answer
+}
+
+/// Dispatches pending default-context GLib work: SDL's registerApp replies (app lifecycle) are
+/// delivered here.
+pub fn ls2_pump() {
+    unsafe {
+        let mut guard = 8;
+        while guard > 0 && g_main_context_pending(std::ptr::null_mut()) != 0 {
+            g_main_context_iteration(std::ptr::null_mut(), 0);
+            guard -= 1;
+        }
+    }
+}
+
+fn nothing() {}
+
+/// twitchnative's interface language is its own setting (English / Italian), so the TV's locale is
+/// not asked for.
+fn system_locale() -> plx_platform::tv::LocaleReply {
+    plx_platform::tv::LocaleReply::Unavailable
+}
+
+/// Our `tv::Port`: the window/surface/bus entries are ours, Home comes from plx's webOS glue, the
+/// rest (Plex storage, Starfish feed sink, toasts) stays at the library's no-op defaults.
+pub static PORT: plx_platform::tv::Port = plx_platform::tv::Port {
+    probe_device: nothing,
+    start_capability_probe: nothing,
+    repair_sandbox: || Err(plx_platform::tv::sandbox::Failure::Unsupported),
+    seal: |_| None,
+    open: |_| None,
+    remove: |_, _| {},
+    system_locale,
+    sound_output: || plx_platform::tv::sound::Reply::NoPlatform,
+    go_home: plx_platform::webos::go_home,
+    poll_home: plx_platform::webos::poll_home,
+    deliver_toast: plx_platform::tv::toast::deliver_without_port,
+    bind_window: |_| {},
+    grab_surface: grab,
+    release_surface: release,
+    arm_opaque_region: nothing,
+    opaque_route: |_| {},
+    clear_opaque_region,
+    pump_bus: ls2_pump,
+    frame_probe_request: nothing,
+    frame_probe_prepare_begin: nothing,
+    frame_probe_prepare_end: nothing,
+    frame_probe_waiting: nothing,
+    frame_probe_acquired: nothing,
+    frame_probe_fields: String::new,
+    sink: &plx_platform::tv::sink::NoSink,
+    display_sink: &plx_platform::tv::sink::NoSink,
+    uri_media: &plx_platform::tv::uri::NoUriMedia,
+};

@@ -1,0 +1,28 @@
+# build output
+/target
+
+# simulator third-party libraries (tools/fetch-sim-deps.ps1; never committed)
+/third_party/win/
+
+# loaded TV key (never commit)
+*.ipk
+
+# secrets / personal data (never commit: the repo is public)
+token.json
+accounts.json
+*.token.json
+login.log
+
+# personal TV config
+.tv-host
+
+# TV libraries pulled by `cargo xtask pull-sysroot` (LG binaries, not redistributable)
+/sysroot
+
+# firmware snapshots for `cargo xtask fwcompat` (LG binaries, never commit)
+/sysroots
+
+# local scratch
+/settings.json
+/favorites.json
+/history.json

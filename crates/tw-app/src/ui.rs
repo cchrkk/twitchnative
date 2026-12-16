@@ -132,6 +132,10 @@ pub fn chat_open() -> bool {
     CHAT_OPEN.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
+/// The mini player's rectangle (16:9) on the 1920x1080 canvas: bottom-right corner, clear of the
+/// last settings row so the switch there stays visible and clickable.
+pub const PIP_RECT: Rect = Rect::new(1576.0, 876.0, 320.0, 180.0);
+
 /// Set by shelf pages (browse / feed) while they show a page-scrolling Stack.
 pub static PAGE_SCROLLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

@@ -22,13 +22,25 @@ Screenshots marked **TV** were captured from an LG OLED TV running the app; the 
 | **Player (TV)** — HUD over the live picture: pause, chat, quality, options | **Live stream + chat (TV)** — Twitch/7TV/BTTV/FFZ emotes, badges and colours over the video |
 | ![Settings in two panes](docs/screenshots/settings.jpg) | ![Sign in to Twitch with device code and QR](docs/screenshots/signin.jpg) |
 | **Settings** — categories on the left, options on the right | **Sign in** — Twitch device code (`twitch.tv/activate`) and QR code |
+| ![Live chat settings with the live ticker preview](docs/screenshots/settings-chat-preview.jpg) | ![Chat settings over the playing video with the single-line ticker](docs/screenshots/player-chat-settings.jpg) |
+| **Live chat settings** — live preview of layout, position, size, colour and single-line ticker | **Chat settings while watching** — change chat live from Player options; panel sits opposite the chat |
+| ![On-screen chat composer keyboard](docs/screenshots/chat-composer.jpg) | ![Picture-in-picture while browsing Home](docs/screenshots/pip.jpg) |
+| **Write in chat** — on-screen keyboard composer when signed in | **Picture-in-picture** — the stream keeps playing in the bottom-right corner while browsing |
+| ![Sidebar entries settings](docs/screenshots/settings-sidebar.jpg) | ![Chat left, top, large, accent background](docs/screenshots/player-chat-custom.jpg) |
+| **Sidebar settings** — show or hide each sidebar entry | **Chat customization** — left, top, large, 55 %, accent background |
+| ![Settings › Live chat with the single-line ticker preview](docs/screenshots/settings-chat-preview.jpg) | ![Chat settings over the playing video](docs/screenshots/player-chat-settings.jpg) |
+| **Live chat settings** — live preview updates on every change (ticker layout shown) | **Chat settings in the player** — adjust layout, ticker, size, position, colours while the stream and chat stay live |
+| ![On-screen keyboard for writing a chat message](docs/screenshots/chat-composer.jpg) | ![Picture-in-picture over Home](docs/screenshots/pip.jpg) |
+| **Write in chat** — on-screen composer, posts as the signed-in viewer | **Picture-in-picture** — keeps playing while you browse the menus |
+| ![Sidebar entries settings](docs/screenshots/settings-sidebar.jpg) | ![Custom chat panel layout](docs/screenshots/player-chat-custom.jpg) |
+| **Sidebar** — show or hide each sidebar entry | **Custom chat** — left/top, accent background, large, 55 % height |
 
 ## Features
 
 **Browsing**
 
 - **Home**: followed channels live (when signed in), the most watched live channels, and the top categories as 3:4 cover art; a *Continue watching* row for unfinished past broadcasts.
-- **Sidebar** (slides in with BACK or from the left edge): Account, Search, Home, Following, Favorites, History, Browse and Settings. Moving through sections switches them; the sidebar closes into the content.
+- **Sidebar** (slides in with BACK or from the left edge): Account, Search, Home, Following, Favorites, History, Browse and Settings. Moving through sections switches them; the sidebar closes into the content. Any entry can be hidden in **Settings › Sidebar** (at least one content section stays visible); while a stream plays in PiP a **Now playing** row opens the player again.
 - **Following** (signed in): live followed channels first, then the offline ones.
 - **Browse**: the top Twitch categories as a portrait cover grid; a category opens its live channels.
 - **Channel page**: avatar, followers, live status, **Follow / Unfollow**, **Add / Remove Favorites**, **Share** (QR code), then the live stream, Featured Clips, Past broadcasts and clips.
@@ -39,22 +51,30 @@ Screenshots marked **TV** were captured from an LG OLED TV running the app; the 
 **Player**
 
 - Live streams through the local **ad-free HLS proxy** (Twitch GQL/Usher, main + backup player types, stitched commercial breaks removed), past broadcasts (HLS from Twitch, muted stretches marked and skipped automatically, resume position) and clips.
-- HUD in SmartTube / ytnative style: channel avatar, LIVE badge, category, title, progress bar with muted markers (VODs), and focused pill controls — **Pause**, **Chat**, **Quality** (Auto or each available variant, up to the quality ceiling), **Options** (quality, chat, sleep timer, reload).
+- HUD in SmartTube / ytnative style: channel avatar, LIVE badge, category, title, progress bar with muted markers (VODs), and focused pill controls — **Pause**, **Chat**, **Write** (signed in), **Quality** (Auto or each available variant, up to the quality ceiling), **Options** (quality, chat on/off, chat settings, write in chat, sleep timer, reload, PiP while browsing, category).
 - Quality picker for live, VODs and clips; D-pad and Magic Remote pointer clicks both work on the HUD.
+- **Picture-in-picture while browsing** (on by default; Settings › Playback or Player options): BACK from the player keeps the video and audio playing in a small 16:9 window in the bottom-right corner while you move through Home, Browse, Search, Settings and menus. The window has pause/play, expand and close buttons (pointer), and **Now playing** in the sidebar reopens it with the remote; starting another stream replaces it.
 - Sleep timer (30 / 60 / 90 min), reload, error and stream-ended overlays with OK to retry/replay.
-- Shortcuts: OK shows the HUD, Left / Right seek ±10 s on VODs and move between controls on the HUD, Up / Down toggle the HUD, BACK hides the HUD or leaves the player.
+- Shortcuts: OK shows the HUD, Left / Right seek ±10 s on VODs and move between controls on the HUD, Up / Down toggle the HUD, BACK hides the HUD or (PiP enabled) minimizes the player; BACK at the root exits.
 
 **Live chat**
 
 - Live Twitch IRC chat (WebSocket) and synchronized **VOD chat replay**, read as a guest or with your account.
 - Twitch, BetterTTV, FrankerFaceZ and 7TV emotes, Twitch badges, generated user colours, sub/resub/raid notices, clear-msg handling.
-- Two layouts: **over the video** (semi-transparent panel over the side of the picture, like the SmartTwitchTV overlay) or **beside the video** (the picture shrinks to 16:9 beside an opaque panel). Left or right side; Small / Medium / Large; background opacity; timestamps, badges and emotes on/off in Settings.
+- Three layouts, all previewed live:
+  - **Over the video**: a semi-transparent panel over the side of the picture (SmartTwitchTV style).
+  - **Beside the video**: the picture shrinks to 16:9 next to an opaque panel.
+  - **Single line at the bottom**: a one-line chat ticker across the bottom of the picture that scrolls from right to left, with emote pictures, badges, colours and timestamps; new messages join from the right edge.
+- Customization: left/right side, top/bottom anchor, panel height (Full / 75 % / 55 % / 40 %), size (Small / Medium / Large — panel width and text/emote size, ticker height), background colour (Dark / Black / Accent / Blue / Green / Red), background opacity, timestamps, badges and emotes. Side, vertical anchor and panel height apply to the panel layouts; the ticker always sits at the bottom and uses size, background, opacity, timestamps, badges and emotes.
+- **Live preview in Settings › Live chat**: a miniature video + chat preview updates on every change, showing layout, position, size, height, colour, opacity and the sample messages.
+- **Chat settings over the live player** (Player options › Chat settings): the same options in a panel on the opposite side of the chat, so you can change them while watching and see the real chat/picture update immediately; OK changes the focused row, Left / Right adjusts it, BACK closes the panel.
+- **Write in chat when signed in**: on live streams, move to the **Write** pill on the HUD (or open Player options, or click the chat input bar / ticker) to open an on-screen keyboard composer with letters, digits, punctuation, shift, backspace, clear and send; Enter/Send posts the message to Twitch and shows it locally. Read-only hints for guests and VOD replays; failed sends keep your draft and show a toast.
 - Unread chat pill when the chat is hidden and new messages arrive.
 
 **Account & settings**
 
 - **Sign in to Twitch** with the device-code flow (`www.twitch.tv/activate`, works with a phone QR scan). The token is kept only on the TV (`token.json` in the app's data folder). Follow/unfollow, the followed live row, followed channels and subscribers-only live streams use the signed-in account; the chat runs with your account when signed in.
-- **Settings** in the ytnative two-pane layout: Playback (quality ceiling 1080p/720p/480p/360p/160p, ads-skipped notice, resume past broadcasts), Interface (English / Italiano, accent colour, cards per row, titles under thumbnails, OLED black background, clock on pages, left-edge sidebar, start page, only-live-favorites), Live chat (default on/off, layout, position, size, background opacity, timestamps, badges, emotes) and Account & about (sign in/out, version, clear search/watch history).
+- **Settings** in the ytnative two-pane layout: Playback (quality ceiling 1080p/720p/480p/360p/160p, ads-skipped notice, resume past broadcasts, picture-in-picture while browsing), Interface (English / Italiano, accent colour, cards per row, titles under thumbnails, OLED black background, clock on pages, left-edge sidebar, start page, only-live-favorites), Sidebar (show/hide Account, Search, Home, Following, Favorites, History, Browse, Settings), Live chat (default on/off, layout over/beside/single-line ticker, horizontal and vertical position, size, panel height, background colour, opacity, timestamps, badges, emotes — with the live preview) and Account & about (sign in/out, version, clear search/watch history).
 - Everything persists in a JSON data folder: `settings.json`, `favorites.json`, `history.json`, `token.json`.
 
 **Platform**
@@ -62,7 +82,7 @@ Screenshots marked **TV** were captured from an LG OLED TV running the app; the 
 - Native webOS app: SDL2 + GLES2 UI plane, SDL exported window + `com.webos.media` for hardware-decoded HLS (H.264/HEVC/AV1, up to 4K on compatible TVs), Magic Remote pointer & wheel, screensaver kept away while a picture plays, colour-accented UI and an app icon.
 - Windows simulator (`cargo xtask sim`) with a fake playback clock, real Twitch data and scriptable remote keys/screenshots.
 
-**Not in this version yet:** mini-player / PiP on BACK, sending chat messages from the TV, live rewind into the broadcast recording, channel points claiming, stream requests, clips download, per-channel speed/quality, more UI languages than English and Italian. A live stream with a long Twitch preroll can sit on the "Starting stream… Skipping ads…" spinner until a clean segment path appears.
+**Not in this version yet:** TV-native keyboard for the chat composer (it uses the in-app on-screen keyboard), sending messages in past-broadcast chat replays (read-only), live rewind into the broadcast recording, channel points claiming, stream requests, clips download, per-channel speed/quality, more UI languages than English and Italian. A live stream with a long Twitch preroll can sit on the "Starting stream… Skipping ads…" spinner until a clean segment path appears.
 
 ## Install
 

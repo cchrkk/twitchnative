@@ -7,8 +7,7 @@ use crate::settings::Settings;
 use crate::store::*;
 use crate::work;
 use plx_machine::machine::{
-    Addr, Canon, Chrome, Cx, Effects, EntryId, Fx, Handled, Host, InputOwner, InstanceId, LogicalState, MachineId, NavOp, RequestId, ScreenId,
-    TimerId,
+    Addr, Canon, Chrome, Cx, Effects, EntryId, Handled, Host, InputOwner, InstanceId, LogicalState, MachineId, RequestId, ScreenId, TimerId,
 };
 use plx_machine::present::Present;
 use plx_ui::dispatch::{CxParts, Rig, Split};
@@ -25,6 +24,7 @@ pub struct TwHost;
 pub enum SettingsPage {
     Playback,
     Interface,
+    Sidebar,
     Chat,
     Account,
     About,
@@ -53,6 +53,7 @@ pub enum Arg {
     Player(PlayArg),
     Settings(SettingsPage),
     SignIn,
+    ChatInput,
     Menu(MenuKind),
     Share(String, String),
 }
@@ -71,6 +72,7 @@ impl ScreenArg for Arg {
             Arg::SignIn => 6,
             Arg::Menu(_) => 7,
             Arg::Share(..) => 8,
+            Arg::ChatInput => 9,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -117,6 +119,8 @@ pub enum AppFx {
     RemoveFavorite(String),
     StartPlay(PlayArg),
     StopPlay,
+    /// BACK left the player while the video was playing: keep it in the mini player.
+    EnterPip,
     TogglePause,
     SeekBy(f64),
     SeekTo(f64),
@@ -126,6 +130,12 @@ pub enum AppFx {
     ReloadPlay,
     ClearHistory,
     RemoveHistory { kind: String, id: String },
+    /// The chat composer's current draft text.
+    ChatDraft(String),
+    /// Post a live chat message as the signed-in viewer.
+    SendChat(String),
+    /// Open or close the in-player chat options panel.
+    SetChatOptions(bool),
 }
 
 /// Worker answers delivered to the screen that asked (`ScreenEvent::Async`).
@@ -191,6 +201,8 @@ pub struct Views<'a> {
     pub player: &'a PlayerView,
     pub signin: &'a SignIn,
     pub now_ms: u32,
+    /// A playback is running in the mini player while pages are in front.
+    pub pip: bool,
 }
 
 impl Host for TwHost {
@@ -234,6 +246,7 @@ impl Mounter<TwHost> for Mount {
             Arg::SignIn => Box::new(crate::screens::signin::SignInScreen::new(entry)),
             Arg::Menu(k) => Box::new(crate::screens::menu::MenuScreen::new(entry, k.clone())),
             Arg::Share(u, t) => Box::new(crate::screens::share::ShareScreen::new(entry, u.clone(), t.clone())),
+            Arg::ChatInput => Box::new(crate::screens::chatinput::ChatInputScreen::new(entry)),
         }
     }
 }
@@ -298,6 +311,8 @@ pub struct AppRig {
     playback: Option<Playback>,
     play_gen: u64,
     chat: Option<ChatHandle>,
+    /// Playback was minimized into the mini player (BACK from the player with PiP enabled).
+    pip: bool,
 }
 
 /// Builds the player for this platform. TV: luna-service + the local HLS proxy + the media service.
@@ -383,6 +398,7 @@ impl AppRig {
             playback: None,
             play_gen: 0,
             chat: None,
+            pip: false,
         }
     }
 
@@ -493,15 +509,56 @@ impl AppRig {
         }
     }
 
+    pub fn pip_active(&self) -> bool {
+        self.pip && self.playback.is_some()
+    }
+
+    pub fn measure(&self) -> &dyn plx_machine::machine::Measure {
+        &self.measure
+    }
+
+    /// The playback argument of the mini player, when a video is minimized.
+    pub fn pip_arg(&self) -> Option<PlayArg> {
+        self.pip.then(|| self.playback.as_ref().map(|pb| pb.arg.clone())).flatten()
+    }
+
+    /// Closes the mini player and stops its playback (the plane returns to full screen / idle).
+    pub fn close_pip(&mut self) {
+        if self.pip {
+            self.stop_play();
+            ui_wake();
+        }
+    }
+
+    pub fn pip_toggle_pause(&mut self) {
+        if self.playback.is_none() {
+            return;
+        }
+        if matches!(self.player.phase, Phase::Playing) {
+            self.player.toggle_pause();
+            ui_wake();
+        }
+    }
+
     fn stop_play(&mut self) {
         self.save_play_position();
         self.stop_chat();
         self.player.stop();
         self.playback = None;
+        self.pip = false;
+        self.store.chat_options_open = false;
         self.player_view = PlayerView::default();
     }
 
     fn start_play(&mut self, from: MachineId, arg: PlayArg) {
+        // Coming back from the mini player: the same playback simply goes full screen again.
+        if self.pip && self.playback.as_ref().is_some_and(|pb| pb.arg == arg) {
+            self.pip = false;
+            self.store.chat.open = self.store.chat.open && self.chat.is_some();
+            crate::ui::animating();
+            crate::ui::CHAT_OPEN.store(self.store.chat.open as i32, Ordering::Relaxed);
+            return;
+        }
         self.stop_play();
         self.play_gen = self.play_gen.wrapping_add(1);
         let gen = self.play_gen;
@@ -875,9 +932,14 @@ impl AppRig {
         }
         #[cfg(not(windows))]
         {
-            let chat_on = self.playback.is_some() && self.store.chat.open;
             let s = &self.store.settings;
-            let r = crate::player::video_rect(chat_on, s.chat_overlay, s.chat_right, s.chat_size);
+            let r = if self.pip && self.playback.is_some() {
+                let p = crate::ui::PIP_RECT;
+                [p.x as i32, p.y as i32, p.w as i32, p.h as i32]
+            } else {
+                let chat_on = self.playback.is_some() && self.store.chat.open && !s.chat_ticker;
+                crate::player::video_rect(chat_on, s.chat_overlay, s.chat_right, s.chat_size)
+            };
             crate::plane::set(r[0], r[1], r[2], r[3]);
         }
 
@@ -903,7 +965,30 @@ impl AppRig {
                         }
                         self.store.chat.version = self.store.chat.version.wrapping_add(1);
                     }
-                    chat::Inbound::Reset => self.store.chat.clear(),
+                    chat::Inbound::Reset => {
+                        self.store.chat.reset();
+                    }
+                    chat::Inbound::Sent(text) => {
+                        let who = self.store.account.clone().unwrap_or_else(|| "you".to_string());
+                        let parts = vec![tw_core::chatmsg::Segment::Text(text)];
+                        self.store.chat.push(ChatEntry::Msg {
+                            id: String::new(),
+                            login: who.clone(),
+                            name: who,
+                            color: [0.74, 0.62, 1.0],
+                            badges: Vec::new(),
+                            parts,
+                            ts_ms: crate::store::now_unix_ms(),
+                            action: false,
+                            notice: false,
+                        });
+                    }
+                    chat::Inbound::SendFailed(text) => {
+                        if self.store.chat.draft.is_empty() {
+                            self.store.chat.draft = text;
+                        }
+                        self.store.toast(crate::i18n::tr("Couldn't send the message").to_string(), self.now_ms);
+                    }
                 }
             }
         }
@@ -1114,7 +1199,7 @@ impl Rig<TwHost> for AppRig {
     fn split(&mut self) -> Split<'_, TwHost> {
         Split {
             mounter: &mut self.mounter,
-            views: Views { store: &self.store, player: &self.player_view, signin: &self.signin, now_ms: self.now_ms },
+            views: Views { store: &self.store, player: &self.player_view, signin: &self.signin, now_ms: self.now_ms, pip: self.pip && self.playback.is_some() },
             measure: &self.measure,
         }
     }
@@ -1231,6 +1316,12 @@ impl Rig<TwHost> for AppRig {
             }
             AppFx::StartPlay(arg) => self.start_play(from, arg),
             AppFx::StopPlay => self.stop_play(),
+            AppFx::EnterPip => {
+                if self.playback.is_some() {
+                    self.pip = true;
+                    crate::ui::animating();
+                }
+            }
             AppFx::TogglePause => {
                 if self.playback.as_ref().is_some_and(|pb| pb.resolving) {
                     return;
@@ -1275,6 +1366,34 @@ impl Rig<TwHost> for AppRig {
                 self.store.forget_history(&kind, &id);
                 self.store.feeds.remove(&FeedKey::Section(Section::History));
                 self.store.toast(crate::i18n::tr("Removed from history"), self.now_ms);
+                out.invalidate(plx_machine::present::Provenance::Input);
+            }
+            AppFx::ChatDraft(text) => {
+                self.store.chat.draft = text.chars().take(500).collect();
+                out.invalidate(plx_machine::present::Provenance::Input);
+            }
+            AppFx::SetChatOptions(open) => {
+                self.store.chat_options_open = open && self.playback.is_some();
+                crate::ui::animating();
+                out.invalidate(plx_machine::present::Provenance::Input);
+            }
+            AppFx::SendChat(text) => {
+                let text: String = text.trim().chars().take(500).collect();
+                if text.is_empty() {
+                    return;
+                }
+                let live = self.playback.as_ref().is_some_and(|pb| pb.arg.kind == PlayKind::Live);
+                let sent = if self.store.signed_in && live && self.store.chat.open {
+                    self.chat.as_ref().is_some_and(|h| h.send(&text))
+                } else {
+                    false
+                };
+                if sent {
+                    self.store.chat.draft.clear();
+                    crate::ui::animating();
+                } else {
+                    self.store.toast(crate::i18n::tr("Couldn't send the message").to_string(), self.now_ms);
+                }
                 out.invalidate(plx_machine::present::Provenance::Input);
             }
         }

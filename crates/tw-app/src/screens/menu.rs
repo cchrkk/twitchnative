@@ -34,6 +34,9 @@ enum Act {
     OpenMenu(MenuKind),
     Quality(Option<u32>),
     Chat(bool),
+    WriteChat,
+    OpenChatOptions,
+    TogglePip,
     CycleSleep,
     ReloadPlay,
     ToggleFavorite(Favorite),
@@ -167,9 +170,18 @@ impl MenuScreen {
                 v.push(row_val("Quality", pv.quality.clone(), Act::OpenMenu(MenuKind::Quality)));
                 if pv.chat_available {
                     v.push(row_val("Chat", crate::i18n::tr(if cx.views.store.chat.open { "On" } else { "Off" }), Act::Chat(!cx.views.store.chat.open)));
+                    v.push(row("Chat settings", Act::OpenChatOptions));
+                }
+                if pv.chat_available && pv.live && cx.views.store.chat.open && cx.views.store.signed_in {
+                    v.push(row("Write in chat…", Act::WriteChat));
                 }
                 v.push(row_val("Sleep timer", sleep_value(cx.views.store, cx.views.now_ms), Act::CycleSleep));
                 v.push(row("Reload", Act::ReloadPlay));
+                v.push(row_val(
+                    "Picture-in-picture while browsing",
+                    crate::i18n::tr(if s.pip_enabled { "On" } else { "Off" }),
+                    Act::TogglePip,
+                ));
                 if let Some(t) = &pv.target {
                     if t.kind == PlayKind::Live {
                         v.push(row_val("Category", if pv.game.is_empty() { "\u{2014}".into() } else { pv.game.clone() }, Act::None));
@@ -182,7 +194,6 @@ impl MenuScreen {
                 let mut seen = std::collections::HashSet::new();
                 let mut sorted: Vec<(String, u32)> = pv.qualities.clone();
                 sorted.sort_by(|a, b| b.1.cmp(&a.1));
-                let mut rows: Vec<MRow> = Vec::new();
                 let mut lv = Vec::new();
                 for (name, h) in sorted {
                     if h == 0 || !seen.insert(h) {
@@ -260,6 +271,20 @@ impl MenuScreen {
                     fx.push(Fx::App(AppFx::ToggleChat));
                 }
                 dismiss(fx, self.entry);
+            }
+            Act::WriteChat => {
+                fx.push(Fx::Nav(NavOp::Replace(Arg::ChatInput)));
+            }
+            Act::OpenChatOptions => {
+                dismiss(fx, self.entry);
+                if !cx.views.store.chat.open {
+                    fx.push(Fx::App(AppFx::ToggleChat));
+                }
+                fx.push(Fx::App(AppFx::SetChatOptions(true)));
+            }
+            Act::TogglePip => {
+                let on = cx.views.store.settings.pip_enabled;
+                fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut crate::settings::Settings| s.pip_enabled = !on))));
             }
             Act::CycleSleep => {
                 let next = sleep_cycle(cx.views.store, cx.views.now_ms);

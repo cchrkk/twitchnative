@@ -4,7 +4,7 @@
 
 use super::common;
 use crate::host::{AppFx, Arg, MenuKind, SettingsPage, TwHost};
-use crate::settings::Settings;
+use crate::settings::{Settings, SidebarSlot, CHAT_BACKGROUNDS, SIDEBAR_SLOTS};
 use crate::ui::{self, Row, VList};
 use plx_machine::machine::{
     Canon, Cx, Edge, Effects, EntryId, FocusKey, Fx, GroupId, Handled, InputEvent, InputKind, Key, LogicalState, Machine, NavOp, ScreenEvent,
@@ -23,46 +23,55 @@ const RIGHT_X: f32 = 676.0;
 const RIGHT_TOP: f32 = 176.0;
 const RIGHT_ROW_H: f32 = 64.0;
 const RIGHT_W: f32 = 1160.0;
+/// The Live chat page narrows the option rows to make room for a live chat preview on the right.
+const CHAT_X: f32 = 580.0;
+const CHAT_W: f32 = 580.0;
+const CHAT_PREVIEW: Rect = Rect::new(1190.0, 280.0, 690.0, 388.125);
 
-const CATS: [(SettingsPage, &str, ui::icon::Kind); 5] = [
+const CATS: [(SettingsPage, &str, ui::icon::Kind); 6] = [
     (SettingsPage::Playback, "Playback", ui::icon::Kind::Play),
     (SettingsPage::Interface, "Interface", ui::icon::Kind::Globe),
+    (SettingsPage::Sidebar, "Sidebar", ui::icon::Kind::List),
     (SettingsPage::Chat, "Live chat", ui::icon::Kind::Chat),
     (SettingsPage::Account, "Account", ui::icon::Kind::User),
     (SettingsPage::About, "About", ui::icon::Kind::Info),
 ];
 
 #[derive(Clone, Copy)]
-enum ChoiceKey {
+pub(crate) enum ChoiceKey {
     QualityCap,
     Language,
     Accent,
     CardColumns,
     StartPage,
     ChatRight,
-    ChatSize,
-    ChatOpacity,
+    ChatTop,
     ChatOverlay,
+    ChatSize,
+    ChatHeight,
+    ChatBg,
+    ChatOpacity,
 }
 
 #[derive(Clone, Copy)]
-enum ToggleKey {
+pub(crate) enum ToggleKey {
     AdsNotice,
     ResumeVods,
+    Pip,
     TitlesUnder,
     BlackBackground,
     ClockOnPages,
     LeftSidebar,
     FavoritesOnlyLive,
     ChatEnabled,
-    ChatOverlay,
     ChatTimestamps,
     ChatBadges,
     ChatEmotes,
+    Sidebar(SidebarSlot),
 }
 
 #[derive(Clone, Copy)]
-enum ActionKey {
+pub(crate) enum ActionKey {
     SignIn,
     SignOut,
     ClearSearches,
@@ -70,13 +79,13 @@ enum ActionKey {
 }
 
 #[derive(Clone, Copy)]
-enum InfoKey {
+pub(crate) enum InfoKey {
     AccountName,
     Version,
 }
 
 #[derive(Clone, Copy)]
-enum Opt {
+pub(crate) enum Opt {
     Toggle(&'static str, ToggleKey),
     Choice(&'static str, ChoiceKey),
     Action(&'static str, ActionKey),
@@ -90,37 +99,39 @@ const START_TITLES: [&str; 5] = ["Home", "Following", "Favorites", "History", "B
 const OPACITIES: [u8; 5] = [100, 85, 70, 55, 40];
 const COLUMNS: [u8; 3] = [3, 4, 5];
 
-fn toggle_get(s: &Settings, k: ToggleKey) -> bool {
+pub(crate) fn toggle_get(s: &Settings, k: ToggleKey) -> bool {
     match k {
         ToggleKey::AdsNotice => s.ads_notice,
         ToggleKey::ResumeVods => s.resume_vods,
+        ToggleKey::Pip => s.pip_enabled,
         ToggleKey::TitlesUnder => s.titles_under,
         ToggleKey::BlackBackground => s.black_background,
         ToggleKey::ClockOnPages => s.clock_on_pages,
         ToggleKey::LeftSidebar => s.left_opens_sidebar,
         ToggleKey::FavoritesOnlyLive => s.favorites_only_live,
         ToggleKey::ChatEnabled => s.chat_enabled,
-        ToggleKey::ChatOverlay => s.chat_overlay,
         ToggleKey::ChatTimestamps => s.chat_timestamps,
         ToggleKey::ChatBadges => s.chat_badges,
         ToggleKey::ChatEmotes => s.chat_emotes,
+        ToggleKey::Sidebar(slot) => slot.get(s),
     }
 }
 
-fn toggle_set(s: &mut Settings, k: ToggleKey, v: bool) {
+pub(crate) fn toggle_set(s: &mut Settings, k: ToggleKey, v: bool) {
     match k {
         ToggleKey::AdsNotice => s.ads_notice = v,
         ToggleKey::ResumeVods => s.resume_vods = v,
+        ToggleKey::Pip => s.pip_enabled = v,
         ToggleKey::TitlesUnder => s.titles_under = v,
         ToggleKey::BlackBackground => s.black_background = v,
         ToggleKey::ClockOnPages => s.clock_on_pages = v,
         ToggleKey::LeftSidebar => s.left_opens_sidebar = v,
         ToggleKey::FavoritesOnlyLive => s.favorites_only_live = v,
         ToggleKey::ChatEnabled => s.chat_enabled = v,
-        ToggleKey::ChatOverlay => s.chat_overlay = v,
         ToggleKey::ChatTimestamps => s.chat_timestamps = v,
         ToggleKey::ChatBadges => s.chat_badges = v,
         ToggleKey::ChatEmotes => s.chat_emotes = v,
+        ToggleKey::Sidebar(slot) => slot.set(s, v),
     }
 }
 
@@ -129,7 +140,7 @@ fn cycle<T: Copy + PartialEq>(list: &[T], cur: T, dir: i32) -> T {
     list[((i + dir).rem_euclid(list.len() as i32)) as usize]
 }
 
-fn choice_value(s: &Settings, k: ChoiceKey) -> String {
+pub(crate) fn choice_value(s: &Settings, k: ChoiceKey) -> String {
     match k {
         ChoiceKey::QualityCap => format!("{}p", s.quality_cap),
         ChoiceKey::Language => crate::i18n::language_name(&s.language).to_string(),
@@ -145,9 +156,21 @@ fn choice_value(s: &Settings, k: ChoiceKey) -> String {
             crate::i18n::tr(START_TITLES[i]).to_string()
         }
         ChoiceKey::ChatRight => crate::i18n::tr(if s.chat_right { "Right" } else { "Left" }).to_string(),
+        ChoiceKey::ChatTop => crate::i18n::tr(if s.chat_top { "Top" } else { "Bottom" }).to_string(),
         ChoiceKey::ChatSize => crate::i18n::tr(["Small", "Medium", "Large"][s.chat_size.min(2) as usize]).to_string(),
+        ChoiceKey::ChatHeight => match s.chat_height.min(3) {
+            0 => crate::i18n::tr("Full").to_string(),
+            n => format!("{} %", [100, 75, 55, 40][n as usize]),
+        },
+        ChoiceKey::ChatBg => crate::i18n::tr(crate::settings::chat_bg_title(&s.chat_bg)).to_string(),
         ChoiceKey::ChatOpacity => format!("{}%", s.chat_opacity),
-        ChoiceKey::ChatOverlay => crate::i18n::tr(if s.chat_overlay { "Over the video" } else { "Beside the video" }).to_string(),
+        ChoiceKey::ChatOverlay => {
+            if s.chat_ticker {
+                crate::i18n::tr("Single line at the bottom").to_string()
+            } else {
+                crate::i18n::tr(if s.chat_overlay { "Over the video" } else { "Beside the video" }).to_string()
+            }
+        }
     }
 }
 
@@ -162,7 +185,7 @@ fn accent_title(name: &str) -> &'static str {
     }
 }
 
-fn choice_cycle(s: &mut Settings, k: ChoiceKey) {
+pub(crate) fn choice_cycle(s: &mut Settings, k: ChoiceKey) {
     match k {
         ChoiceKey::QualityCap => s.quality_cap = cycle(&QUALITY_CAPS, s.quality_cap, 1),
         ChoiceKey::Language => {
@@ -181,13 +204,29 @@ fn choice_cycle(s: &mut Settings, k: ChoiceKey) {
             s.start_page = START_PAGES[(i + 1) % START_PAGES.len()].to_string();
         }
         ChoiceKey::ChatRight => s.chat_right = !s.chat_right,
+        ChoiceKey::ChatTop => s.chat_top = !s.chat_top,
         ChoiceKey::ChatSize => s.chat_size = (s.chat_size + 1) % 3,
+        ChoiceKey::ChatHeight => s.chat_height = (s.chat_height + 1) % 4,
+        ChoiceKey::ChatBg => {
+            let cur = CHAT_BACKGROUNDS.iter().position(|b| *b == s.chat_bg).unwrap_or(0);
+            s.chat_bg = CHAT_BACKGROUNDS[(cur + 1) % CHAT_BACKGROUNDS.len()].to_string();
+        }
         ChoiceKey::ChatOpacity => s.chat_opacity = cycle(&OPACITIES, s.chat_opacity, 1),
-        ChoiceKey::ChatOverlay => s.chat_overlay = !s.chat_overlay,
+        ChoiceKey::ChatOverlay => {
+            if s.chat_ticker {
+                s.chat_ticker = false;
+                s.chat_overlay = true;
+            } else if s.chat_overlay {
+                s.chat_overlay = false;
+            } else {
+                s.chat_overlay = true;
+                s.chat_ticker = true;
+            }
+        }
     }
 }
 
-fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
+pub(crate) fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
     use ChoiceKey as C;
     use InfoKey as I;
     use ToggleKey as T;
@@ -196,6 +235,7 @@ fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
             Opt::Choice("Quality", C::QualityCap),
             Opt::Toggle("Ads skipped notice", T::AdsNotice),
             Opt::Toggle("Resume past broadcasts", T::ResumeVods),
+            Opt::Toggle("Picture-in-picture while browsing", T::Pip),
         ],
         SettingsPage::Interface => vec![
             Opt::Choice("Language", C::Language),
@@ -208,11 +248,18 @@ fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
             Opt::Choice("Start page", C::StartPage),
             Opt::Toggle("Only live favorites", T::FavoritesOnlyLive),
         ],
+        SettingsPage::Sidebar => SIDEBAR_SLOTS
+            .iter()
+            .map(|slot| Opt::Toggle(slot.label(), T::Sidebar(*slot)))
+            .collect(),
         SettingsPage::Chat => vec![
             Opt::Toggle("Show chat by default", T::ChatEnabled),
             Opt::Choice("Chat layout", C::ChatOverlay),
             Opt::Choice("Chat position", C::ChatRight),
+            Opt::Choice("Chat vertical position", C::ChatTop),
             Opt::Choice("Chat size", C::ChatSize),
+            Opt::Choice("Chat panel height", C::ChatHeight),
+            Opt::Choice("Chat background", C::ChatBg),
             Opt::Choice("Chat background opacity", C::ChatOpacity),
             Opt::Toggle("Timestamps in chat", T::ChatTimestamps),
             Opt::Toggle("Badges in chat", T::ChatBadges),
@@ -267,8 +314,17 @@ impl SettingsScreen {
         CATS.iter().position(|c| c.0 == self.page).unwrap_or(0)
     }
 
-    fn right_rect(i: usize) -> Rect {
-        Rect::new(RIGHT_X, RIGHT_TOP + i as f32 * RIGHT_ROW_H, RIGHT_W, RIGHT_ROW_H - 6.0)
+    fn right_geom(page: SettingsPage) -> (f32, f32, f32, f32) {
+        if page == SettingsPage::Chat {
+            (CHAT_X, RIGHT_TOP, CHAT_W, RIGHT_ROW_H)
+        } else {
+            (RIGHT_X, RIGHT_TOP, RIGHT_W, RIGHT_ROW_H)
+        }
+    }
+
+    fn right_rect(page: SettingsPage, i: usize) -> Rect {
+        let (x, top, w, row_h) = Self::right_geom(page);
+        Rect::new(x, top + i as f32 * row_h, w, row_h - 6.0)
     }
 
     fn focus(&self, elem: u32, fx: &mut Effects<'_, TwHost>) {
@@ -363,6 +419,279 @@ impl Machine<TwHost> for SettingsScreen {
     }
 }
 
+enum PreviewTok {
+    Text(String, [f32; 4], bool, i32),
+    Badge([f32; 4]),
+    Emote,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_preview_msg(
+    p: plx_ui::Painter,
+    m: &dyn plx_machine::machine::Measure,
+    s: &Settings,
+    area: Rect,
+    y: &mut f32,
+    name: &str,
+    color: [f32; 4],
+    text: &str,
+    badge: Option<[f32; 4]>,
+    emote: bool,
+) {
+    let mut toks = Vec::new();
+    if s.chat_timestamps {
+        toks.push(PreviewTok::Text("14:32 ".into(), [1.0, 1.0, 1.0, 0.42], false, 11));
+    }
+    if s.chat_badges {
+        if let Some(c) = badge {
+            toks.push(PreviewTok::Badge(c));
+        }
+    }
+    toks.push(PreviewTok::Text(format!("{name}: "), color, true, 14));
+    for w in text.split_whitespace() {
+        toks.push(PreviewTok::Text(format!("{w} "), [0.94, 0.94, 0.96, 0.96], false, 14));
+    }
+    if emote {
+        if s.chat_emotes {
+            toks.push(PreviewTok::Emote);
+        } else {
+            toks.push(PreviewTok::Text("Kappa ".into(), [0.94, 0.94, 0.96, 0.96], false, 14));
+        }
+    }
+    // Split any text token wider than the preview panel at character boundaries, so a
+    // long unbroken word wraps inside the preview instead of running off its edge.
+    if area.w > 0.0 {
+        let mut expanded: Vec<PreviewTok> = Vec::new();
+        for tok in toks {
+            match tok {
+                PreviewTok::Text(t, col, bold, size) => {
+                    let mut rest = t.as_str();
+                    while ui::text_width(m, rest, size, bold) > area.w {
+                        let mut n = ui::fit_prefix(m, rest, area.w, size, bold);
+                        if n == 0 {
+                            n = rest.chars().next().map_or(rest.len(), |c| c.len_utf8());
+                        }
+                        expanded.push(PreviewTok::Text(rest[..n].to_string(), col, bold, size));
+                        rest = &rest[n..];
+                    }
+                    if !rest.is_empty() {
+                        expanded.push(PreviewTok::Text(rest.to_string(), col, bold, size));
+                    }
+                }
+                other => expanded.push(other),
+            }
+        }
+        toks = expanded;
+    }
+    let line_h = 17.0;
+    if *y + line_h > area.y + area.h {
+        return;
+    }
+    let mut x = area.x;
+    for tok in toks {
+        let w = match &tok {
+            PreviewTok::Text(t, _, bold, size) => ui::text_width(m, t, *size, *bold),
+            PreviewTok::Badge(_) => 13.0,
+            PreviewTok::Emote => 16.0,
+        };
+        if x + w > area.x + area.w && x > area.x {
+            x = area.x;
+            *y += line_h;
+            if *y + line_h > area.y + area.h {
+                break;
+            }
+        }
+        match tok {
+            PreviewTok::Text(t, col, bold, size) => {
+                ui::text_raw(p, &t, x, *y, size, col, ui::ALIGN_LEFT, bold);
+            }
+            PreviewTok::Badge(col) => {
+                ui::fill(p, Rect::new(x, *y + 2.0, 11.0, 11.0), 3.0, col);
+            }
+            PreviewTok::Emote => {
+                let r = Rect::new(x, *y + 1.0, 14.0, 14.0);
+                ui::fill(p, r, 4.0, [1.0, 0.62, 0.18, 1.0]);
+                ui::text_raw(p, ":D", x + 1.0, *y, 10, ui::WHITE, ui::ALIGN_LEFT, true);
+            }
+        }
+        x += w;
+    }
+    *y += line_h;
+}
+
+fn preview_video(p: plx_ui::Painter, video: Rect, rad: f32) {
+    ui::fill(p, video, rad, [0.105, 0.155, 0.255, 1.0]);
+    if video.w > 80.0 && video.h > 50.0 {
+        let sun = (video.h * 0.22).min(58.0);
+        ui::fill(p, Rect::new(video.x + video.w * 0.40, video.y + video.h * 0.16, sun, sun), sun / 2.0, [1.0, 0.78, 0.36, 0.90]);
+        ui::fill(p, Rect::new(video.x, video.y + video.h * 0.64, video.w, video.h * 0.36), 0.0, [0.05, 0.105, 0.13, 0.95]);
+        ui::fill(
+            p,
+            Rect::new(video.x + video.w * 0.08, video.y + video.h * 0.48, video.w * 0.36, video.h * 0.30),
+            10.0,
+            [0.15, 0.24, 0.35, 0.95],
+        );
+        ui::fill(
+            p,
+            Rect::new(video.x + video.w * 0.46, video.y + video.h * 0.54, video.w * 0.30, video.h * 0.24),
+            10.0,
+            [0.20, 0.30, 0.40, 0.95],
+        );
+    }
+    ui::text_raw(p, "video", video.x + video.w / 2.0, video.y + video.h / 2.0 - 10.0, 16, [1.0, 1.0, 1.0, 0.28], ui::ALIGN_CENTER, false);
+}
+
+fn preview_ticker_line(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, s: &Settings, bar: Rect, size: i32) {
+    let ty = bar.y + (bar.h - size as f32 * 1.3) / 2.0;
+    let right = bar.x + bar.w - 12.0;
+    let mut x = bar.x + 12.0;
+    let mut toks: Vec<(String, [f32; 4], bool)> = Vec::new();
+    if s.chat_timestamps {
+        toks.push(("14:32 ".into(), [1.0, 1.0, 1.0, 0.42], false));
+    }
+    if s.chat_badges {
+        toks.push(("\u{25CF} ".into(), [0.25, 0.85, 0.45, 1.0], false));
+    }
+    toks.push(("ModUser: ".into(), [0.55, 0.95, 1.0, 1.0], true));
+    toks.push((format!("{}  \u{2022}  ", crate::i18n::tr("Nice stream!")), [0.94, 0.94, 0.96, 0.96], false));
+    toks.push(("Viewer: ".into(), [0.78, 0.65, 1.0, 1.0], true));
+    toks.push(("hello ".into(), [0.94, 0.94, 0.96, 0.96], false));
+    if s.chat_emotes {
+        toks.push(("\u{2605} ".into(), [1.0, 0.62, 0.18, 1.0], true));
+    } else {
+        toks.push(("Kappa ".into(), [0.94, 0.94, 0.96, 0.96], false));
+    }
+    toks.push(("  \u{2022}  ".into(), [1.0, 1.0, 1.0, 0.40], false));
+    toks.push(("Chatter: ".into(), [1.0, 0.64, 0.52, 1.0], true));
+    toks.push((crate::i18n::tr("This is how chat looks.").into(), [0.94, 0.94, 0.96, 0.96], false));
+    for (t, col, bold) in toks {
+        let w = ui::text_width(m, &t, size, bold);
+        if x + w > right {
+            let room = (right - x).max(0.0);
+            if room > 12.0 {
+                ui::text_cut(p, m, &t, x, ty, room, size, col, ui::ALIGN_LEFT, bold);
+            }
+            break;
+        }
+        ui::text_raw(p, &t, x, ty, size, col, ui::ALIGN_LEFT, bold);
+        x += w;
+    }
+}
+
+/// A live miniature of the player's chat panel in Settings: the chosen layout, side, vertical
+/// anchor, size, height, background and opacity are drawn with sample messages so every change
+/// is visible at once.
+fn draw_chat_preview(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, s: &Settings, canvas: Rect) {
+    ui::text(p, "Live preview", canvas.x, canvas.y - 44.0, 28, ui::WHITE, ui::ALIGN_LEFT, true);
+    let size_label = crate::i18n::tr(["Small", "Medium", "Large"][s.chat_size.min(2) as usize]);
+    let summary = if s.chat_ticker {
+        let layout = crate::i18n::tr("Single line at the bottom");
+        format!("{layout}  \u{00B7}  {size_label}")
+    } else {
+        let layout = crate::i18n::tr(if s.chat_overlay { "Over the video" } else { "Beside the video" });
+        let side = crate::i18n::tr(if s.chat_right { "Right" } else { "Left" });
+        let vert = crate::i18n::tr(if s.chat_top { "Top" } else { "Bottom" });
+        format!("{layout}  \u{00B7}  {side}  \u{00B7}  {vert}  \u{00B7}  {size_label}")
+    };
+    if s.chat_ticker {
+        ui::fill(p, canvas, 16.0, [0.055, 0.08, 0.14, 1.0]);
+        preview_video(p, canvas, 16.0);
+        let bh = (canvas.h * 0.105).clamp(28.0, 42.0);
+        let bar = Rect::new(canvas.x, canvas.y + canvas.h - bh, canvas.w, bh);
+        let bg = crate::player::chat_bg(s);
+        let a = (s.chat_opacity as f32 / 100.0 * 0.85).clamp(0.20, 0.94);
+        ui::fill(p, bar, 0.0, [bg[0], bg[1], bg[2], a]);
+        ui::fill(p, Rect::new(bar.x, bar.y, bar.w, 1.0), 0.0, [1.0, 1.0, 1.0, 0.18]);
+        let font = if s.chat_size == 2 { 15 } else { 13 };
+        preview_ticker_line(p, m, s, bar, font);
+        p.rring(canvas, 16.0, 1.5, [1.0, 1.0, 1.0, 0.16]);
+        ui::text_cut(p, m, &summary, canvas.x + canvas.w / 2.0, canvas.y + canvas.h + 18.0, canvas.w, 21, ui::DIM, ui::ALIGN_CENTER, false);
+        let hint = crate::i18n::tr("Changes are shown live.");
+        ui::text_cut(p, m, hint, canvas.x + canvas.w / 2.0, canvas.y + canvas.h + 50.0, canvas.w, 20, ui::FAINT, ui::ALIGN_CENTER, false);
+        return;
+    }
+    let pw = (crate::player::chat_width(s.chat_size) * 0.40).round();
+    let ph = (canvas.h * s.chat_panel_height()).round().clamp(140.0, canvas.h);
+    let px = if s.chat_right { canvas.x + canvas.w - pw } else { canvas.x };
+    let py = if s.chat_top { canvas.y } else { canvas.y + canvas.h - ph };
+    let panel = Rect::new(px, py, pw, ph);
+
+    let outer = if s.chat_overlay { [0.055, 0.08, 0.14, 1.0] } else { [0.03, 0.032, 0.042, 1.0] };
+    ui::fill(p, canvas, 16.0, outer);
+    let video = if s.chat_overlay {
+        canvas
+    } else {
+        let vw = canvas.w - pw;
+        let vh = (vw * 9.0 / 16.0).round();
+        Rect::new(if s.chat_right { canvas.x } else { canvas.x + pw }, canvas.y + (canvas.h - vh) / 2.0, vw, vh)
+    };
+    preview_video(p, video, if s.chat_overlay { 16.0 } else { 6.0 });
+
+    let a = if s.chat_overlay { (s.chat_opacity as f32 / 100.0 * 0.80).clamp(0.15, 0.92) } else { 1.0 };
+    let bg = crate::player::chat_bg(s);
+    let rad = if ph >= canvas.h - 1.0 { 0.0 } else { 12.0 };
+    ui::fill(p, panel, rad, [bg[0], bg[1], bg[2], a]);
+    p.rring(panel, rad, 1.2, [1.0, 1.0, 1.0, 0.16]);
+    ui::text_raw(p, "Chat", panel.x + 10.0, panel.y + 8.0, 19, ui::WHITE, ui::ALIGN_LEFT, true);
+    let st = crate::i18n::tr("Connected");
+    ui::text_raw(p, st, panel.x + panel.w - 10.0, panel.y + 11.0, 12, [1.0, 1.0, 1.0, 0.48], ui::ALIGN_RIGHT, false);
+    ui::fill(p, Rect::new(panel.x + 8.0, panel.y + 34.0, panel.w - 16.0, 1.0), 0.0, [1.0, 1.0, 1.0, 0.14]);
+
+    let input = Rect::new(panel.x + 8.0, panel.y + panel.h - 36.0, panel.w - 16.0, 28.0);
+    ui::fill(p, input, 10.0, [1.0, 1.0, 1.0, 0.10]);
+    let acc = ui::accent();
+    if input.w > 110.0 {
+        let sd = (input.h - 8.0).min(20.0);
+        let sr = Rect::new(input.x + input.w - 6.0 - sd, input.y + (input.h - sd) / 2.0, sd, sd);
+        ui::fill(p, sr, sd / 2.0, [acc[0], acc[1], acc[2], 0.95]);
+        ui::icon::draw(p, ui::icon::Kind::Send, Rect::new(sr.x + 4.0, sr.y + 4.0, sd - 8.0, sd - 8.0), ui::WHITE, true);
+    }
+    let hint = crate::i18n::tr("Write a message…");
+    let hint_size = if input.w < 150.0 { 10 } else { 13 };
+    let hint_w = (input.w - 46.0).max(20.0);
+    ui::text_cut(p, m, hint, input.x + 8.0, input.y + 6.0, hint_w, hint_size, [1.0, 1.0, 1.0, 0.46], ui::ALIGN_LEFT, false);
+
+    let area = Rect::new(panel.x + 8.0, panel.y + 40.0, panel.w - 16.0, (input.y - 6.0) - (panel.y + 40.0));
+    if area.h > 18.0 && area.w > 60.0 {
+        let mut y = area.y;
+        draw_preview_msg(
+            p,
+            m,
+            s,
+            area,
+            &mut y,
+            "ModUser",
+            [0.55, 0.95, 1.0, 1.0],
+            &crate::i18n::tr("Nice stream!"),
+            Some([0.25, 0.85, 0.45, 1.0]),
+            false,
+        );
+        draw_preview_msg(p, m, s, area, &mut y, "Viewer", [0.78, 0.65, 1.0, 1.0], "hello", None, true);
+        draw_preview_msg(
+            p,
+            m,
+            s,
+            area,
+            &mut y,
+            "Chatter",
+            [1.0, 0.64, 0.52, 1.0],
+            &crate::i18n::tr("This is how chat looks."),
+            Some([1.0, 0.55, 0.2, 1.0]),
+            false,
+        );
+    }
+    p.rring(canvas, 16.0, 1.5, [1.0, 1.0, 1.0, 0.16]);
+
+    let layout = crate::i18n::tr(if s.chat_overlay { "Over the video" } else { "Beside the video" });
+    let side = crate::i18n::tr(if s.chat_right { "Right" } else { "Left" });
+    let vert = crate::i18n::tr(if s.chat_top { "Top" } else { "Bottom" });
+    let size = crate::i18n::tr(["Small", "Medium", "Large"][s.chat_size.min(2) as usize]);
+    let summary = format!("{layout}  \u{00B7}  {side}  \u{00B7}  {vert}  \u{00B7}  {size}");
+    ui::text_cut(p, m, &summary, canvas.x + canvas.w / 2.0, canvas.y + canvas.h + 18.0, canvas.w, 21, ui::DIM, ui::ALIGN_CENTER, false);
+    let hint = crate::i18n::tr("Changes are shown live.");
+    ui::text_cut(p, m, hint, canvas.x + canvas.w / 2.0, canvas.y + canvas.h + 50.0, canvas.w, 20, ui::FAINT, ui::ALIGN_CENTER, false);
+}
+
 impl Focusable<TwHost> for SettingsScreen {
     fn groups(&self, cx: &Cx<'_, TwHost>, out: &mut Vec<GroupSpec>) {
         out.push(self.left.spec(CATS.len()));
@@ -374,7 +703,10 @@ impl Focusable<TwHost> for SettingsScreen {
                 seat: Seat::Remembered,
                 reachable: AxisMask::BOTH,
                 edge: [EdgeRule::Geometric; 4],
-                extent: Rect::new(RIGHT_X, RIGHT_TOP, RIGHT_W, n as f32 * RIGHT_ROW_H),
+                extent: {
+                    let (x, top, w, row_h) = Self::right_geom(self.page);
+                    Rect::new(x, top, w, n as f32 * row_h)
+                },
                 len: n,
                 elem: ElemKind::Control,
             });
@@ -416,7 +748,7 @@ impl Focusable<TwHost> for SettingsScreen {
         if i >= n {
             return None;
         }
-        let r = Self::right_rect(i);
+        let r = Self::right_rect(self.page, i);
         Some(Placed { rect: r, rest_rect: r, clip: Rect::new(0.0, 0.0, 1920.0, 1080.0), index: Some(i as u32) })
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, TwHost>) -> FocusKey<u32> {
@@ -471,38 +803,60 @@ impl Screen<TwHost> for SettingsScreen {
             .collect();
         self.left.draw(p, m, &left_rows, self.left.focused(cx, CATS.len()));
         self.left.stops(f, CATS.len());
-        // Right pane: options.
+        // Right pane: options. On the Live chat page the column is narrower so the live chat
+        // preview beside it shows each change at once.
         let opts = rows_for(self.page, cx);
         let s = &cx.views.store.settings;
+        let compact = self.page == SettingsPage::Chat;
         for (i, opt) in opts.iter().enumerate() {
-            let r = Self::right_rect(i);
+            let r = Self::right_rect(self.page, i);
             let elem = RIGHT_BASE + i as u32;
             let focused = cx.focus.current.is_some_and(|k| k.entry == self.entry && k.elem == elem);
             if focused {
                 ui::fill(p, r, 12.0, ui::ROW_FOCUS);
             }
-            let ty = r.y + (r.h - 28.0 * 1.3) / 2.0;
+            let label_size = if compact { 24 } else { 28 };
+            let ty = r.y + (r.h - label_size as f32 * 1.3) / 2.0;
             let ink = if focused { ui::WHITE } else { ui::DIM };
-            let (label, kind) = match opt {
-                Opt::Toggle(l, _) => (*l, 0),
-                Opt::Choice(l, _) => (*l, 1),
-                Opt::Action(l, _) => (*l, 2),
-                Opt::Info(l, _) => (*l, 3),
+            let label = match opt {
+                Opt::Toggle(l, _) | Opt::Choice(l, _) | Opt::Action(l, _) | Opt::Info(l, _) => *l,
             };
             let label_draw = if label == "Quality" { "Quality ceiling" } else { label };
-            ui::text_cut(p, m, crate::i18n::tr(label_draw), r.x + 26.0, ty, 560.0, 28, ink, ui::ALIGN_LEFT, focused);
+            let label_room = if compact { r.w - 30.0 - 250.0 } else { 560.0 };
+            ui::text_cut(p, m, crate::i18n::tr(label_draw), r.x + if compact { 20.0 } else { 26.0 }, ty, label_room, label_size, ink, ui::ALIGN_LEFT, focused);
             match opt {
                 Opt::Toggle(_, k) => {
                     let on = toggle_get(s, *k);
-                    let sw = Rect::new(r.x + r.w - 26.0 - 64.0, r.y + (r.h - 34.0) / 2.0, 64.0, 34.0);
-                    ui::fill(p, sw, 17.0, if on { ui::accent() } else { [1.0, 1.0, 1.0, 0.20] });
-                    let kx = if on { sw.x + sw.w - 30.0 } else { sw.x + 4.0 };
-                    ui::fill(p, Rect::new(kx, sw.y + 4.0, 26.0, 26.0), 13.0, if on { ui::WHITE } else { [0.85, 0.85, 0.88, 1.0] });
+                    let sw = if compact {
+                        Rect::new(r.x + r.w - 22.0 - 52.0, r.y + (r.h - 28.0) / 2.0, 52.0, 28.0)
+                    } else {
+                        Rect::new(r.x + r.w - 26.0 - 64.0, r.y + (r.h - 34.0) / 2.0, 64.0, 34.0)
+                    };
+                    ui::fill(p, sw, sw.h / 2.0, if on { ui::accent() } else { [1.0, 1.0, 1.0, 0.20] });
+                    let kd = sw.h - 8.0;
+                    let kx = if on { sw.x + sw.w - 4.0 - kd } else { sw.x + 4.0 };
+                    ui::fill(p, Rect::new(kx, sw.y + 4.0, kd, kd), kd / 2.0, if on { ui::WHITE } else { [0.85, 0.85, 0.88, 1.0] });
                 }
                 Opt::Choice(_, k) => {
                     let v = choice_value(s, *k);
-                    ui::text_cut(p, m, &v, r.x + r.w - 58.0, ty, 420.0, 26, if focused { ui::WHITE } else { ui::DIM }, ui::ALIGN_RIGHT, false);
-                    ui::text_raw(p, "\u{203A}", r.x + r.w - 34.0, ty - 2.0, 32, ui::FAINT, ui::ALIGN_LEFT, false);
+                    if compact {
+                        ui::text_cut(
+                            p,
+                            m,
+                            &v,
+                            r.x + r.w - 38.0,
+                            ty + 2.0,
+                            220.0,
+                            19,
+                            if focused { ui::WHITE } else { ui::DIM },
+                            ui::ALIGN_RIGHT,
+                            false,
+                        );
+                        ui::text_raw(p, "\u{203A}", r.x + r.w - 24.0, ty - 1.0, 26, ui::FAINT, ui::ALIGN_LEFT, false);
+                    } else {
+                        ui::text_cut(p, m, &v, r.x + r.w - 58.0, ty, 420.0, 26, if focused { ui::WHITE } else { ui::DIM }, ui::ALIGN_RIGHT, false);
+                        ui::text_raw(p, "\u{203A}", r.x + r.w - 34.0, ty - 2.0, 32, ui::FAINT, ui::ALIGN_LEFT, false);
+                    }
                 }
                 Opt::Action(..) => {
                     ui::text_raw(p, "\u{203A}", r.x + r.w - 34.0, ty - 2.0, 32, ui::FAINT, ui::ALIGN_LEFT, false);
@@ -516,6 +870,9 @@ impl Screen<TwHost> for SettingsScreen {
                 }
             }
             ui::stop(f, FocusKey { entry: self.entry, elem }, r, Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        }
+        if compact {
+            draw_chat_preview(p, m, s, CHAT_PREVIEW);
         }
         if self.page == SettingsPage::About {
             let note = crate::i18n::tr("twitchnative is an unofficial Twitch client for LG webOS TVs. Not affiliated with Twitch or Amazon. GPL-3.0, built on plx-native and tw-core.");

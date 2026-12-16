@@ -2,7 +2,7 @@
 //! plane; this screen draws the HUD, the chat panel and failure / end overlays over it.
 
 use super::common;
-use crate::host::{AppFx, Arg, MenuKind, Msg, PlayerView, TwHost};
+use crate::host::{AppFx, Arg, MenuKind, PlayerView, TwHost};
 use crate::player::Phase;
 use crate::settings::Settings;
 use crate::store::{ChatEntry, PlayArg};
@@ -13,7 +13,6 @@ use plx_ui::screen::{At, Dir, DrawFrame, Focusable, GroupSpec, Placed, RenderStr
 use plx_ui::Rect;
 use std::borrow::Cow;
 
-const G_NONE: GroupId = GroupId(0);
 const HUD_MS: u32 = 5000;
 
 struct State(String);
@@ -30,18 +29,182 @@ impl LogicalState for State {
 enum Ctrl {
     Pause,
     Chat,
+    Write,
     Quality,
     Options,
 }
 
-fn controls(v: &PlayerView) -> Vec<Ctrl> {
+fn controls(v: &PlayerView, chat_open: bool, can_write: bool) -> Vec<Ctrl> {
     let mut c = vec![Ctrl::Pause];
     if v.chat_available {
         c.push(Ctrl::Chat);
     }
+    if chat_open && can_write {
+        c.push(Ctrl::Write);
+    }
     c.push(Ctrl::Quality);
     c.push(Ctrl::Options);
     c
+}
+
+const TICKER_GAP: f32 = 30.0;
+const TICKER_SPEED: f32 = 115.0;
+const TICKER_RECENT_W: f32 = 1700.0;
+const TICKER_RECENT_N: usize = 5;
+const TICKER_MAX_ITEMS: usize = 24;
+/// Fastest the ticker scrolls when a busy chat piles up a backlog (px/s). The
+/// speed grows with the backlog so the queue drains instead of the newest
+/// messages waiting far off the right edge while the bar sits empty.
+const TICKER_MAX_SPEED: f32 = 950.0;
+
+/// Current scroll speed: the base speed plus a share of the backlog still off
+/// the right edge, so a flood of messages drains in a few seconds (decaying
+/// backlog) instead of minutes, without dropping any message.
+fn ticker_speed(items: &std::collections::VecDeque<TickerItem>) -> f32 {
+    let pending = items.back().map(|b| (b.x + b.width - 1920.0).max(0.0)).unwrap_or(0.0);
+    (TICKER_SPEED + pending / 8.0).min(TICKER_MAX_SPEED)
+}
+
+struct TickerItem {
+    width: f32,
+    x: f32,
+    pieces: Vec<(f32, f32, Piece)>,
+}
+
+struct TickerCache {
+    sig: u64,
+    initialized: bool,
+    /// Key of the last chat entry already queued in the ticker. Tracked by identity,
+    /// not by index: the chat history is capped and drains from the front, so an
+    /// index would drift and reset the whole ticker on every new message.
+    last_key: String,
+    items: std::collections::VecDeque<TickerItem>,
+    last_ms: u32,
+}
+
+impl Default for TickerCache {
+    fn default() -> Self {
+        TickerCache { sig: 0, initialized: false, last_key: String::new(), items: Default::default(), last_ms: 0 }
+    }
+}
+
+fn ticker_entry_key(entry: &ChatEntry) -> String {
+    match entry {
+        ChatEntry::Msg { id, login, name, ts_ms, .. } => {
+            if !id.is_empty() {
+                format!("i:{id}")
+            } else {
+                format!("m:{login}:{name}:{ts_ms}")
+            }
+        }
+        ChatEntry::Info(t) => format!("t:{t}"),
+    }
+}
+
+fn ticker_item(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure) -> TickerItem {
+    let pe = prepare_entry(entry, s, m, 1.0e9);
+    let mut pieces = Vec::new();
+    let mut x = 0.0f32;
+    for pp in pe.pieces {
+        if let Piece::Text { s: t, .. } = &pp.piece {
+            if t == "\n" {
+                continue;
+            }
+        }
+        let w = piece_width(m, &pp.piece);
+        pieces.push((x, w, pp.piece));
+        x += w;
+    }
+    TickerItem { width: x, x: 0.0, pieces }
+}
+
+fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Settings, m: &dyn plx_machine::machine::Measure) {
+    let sig = 1
+        + ((s.chat_size.min(2) as u64) << 1)
+        + ((s.chat_timestamps as u64) << 4)
+        + ((s.chat_badges as u64) << 5)
+        + ((s.chat_emotes as u64) << 6);
+    if sig != cache.sig {
+        cache.sig = sig;
+        cache.initialized = false;
+        cache.last_key.clear();
+        cache.items.clear();
+        cache.last_ms = 0;
+    }
+    let entries = &chat.entries;
+    if entries.is_empty() {
+        cache.initialized = false;
+        cache.last_key.clear();
+        cache.items.clear();
+        return;
+    }
+    if cache.initialized {
+        // Queue only the entries after the last one already queued. Searching by key
+        // (from the newest end) stays correct when the capped history drains old
+        // entries from the front or a single entry is removed by a clear-message.
+        match entries.iter().rposition(|e| ticker_entry_key(e) == cache.last_key) {
+            Some(idx) => {
+                for e in &entries[idx + 1..] {
+                    let mut it = ticker_item(e, s, m);
+                    let tail = cache.items.back().map(|b| b.x + b.width).unwrap_or(0.0);
+                    it.x = if cache.items.is_empty() { 1920.0 } else { 1920.0_f32.max(tail + TICKER_GAP) };
+                    cache.items.push_back(it);
+                }
+                if idx + 1 < entries.len() {
+                    cache.last_key = ticker_entry_key(entries.last().unwrap());
+                }
+            }
+            None => {
+                // The queued history was replaced (new channel/playback): start over.
+                cache.initialized = false;
+                cache.last_key.clear();
+                cache.items.clear();
+            }
+        }
+    }
+    if !cache.initialized {
+        // Recent messages, laid out as one line ending at the right edge of the screen; it then
+        // scrolls left and new messages join from the right edge.
+        let mut picks: Vec<TickerItem> = Vec::new();
+        let mut total = 0.0f32;
+        for i in (0..entries.len()).rev() {
+            let it = ticker_item(&entries[i], s, m);
+            if !picks.is_empty() && (picks.len() >= TICKER_RECENT_N || total + it.width + TICKER_GAP > TICKER_RECENT_W) {
+                break;
+            }
+            total += it.width + TICKER_GAP;
+            picks.push(it);
+        }
+        picks.reverse();
+        let content_w: f32 = picks.iter().map(|it| it.width).sum::<f32>() + TICKER_GAP * picks.len().saturating_sub(1) as f32;
+        let mut cx = 1920.0 - content_w;
+        for mut it in picks {
+            it.x = cx;
+            cx += it.width + TICKER_GAP;
+            cache.items.push_back(it);
+        }
+        cache.initialized = true;
+        cache.last_key = ticker_entry_key(entries.last().unwrap());
+    }
+    while cache.items.len() > TICKER_MAX_ITEMS {
+        // Drop from the back (not yet entered) rather than the front: popping the
+        // front used to delete the messages currently on screen, leaving the bar
+        // empty until the rest of the queue scrolled in.
+        if cache.items.front().is_some_and(|f| f.x + f.width < 0.0) {
+            cache.items.pop_front();
+        } else {
+            cache.items.pop_back();
+        }
+    }
+}
+
+fn ticker_bar_rect(s: &Settings) -> Rect {
+    let h = match s.chat_size {
+        0 => 44.0,
+        2 => 58.0,
+        _ => 50.0,
+    };
+    Rect::new(0.0, 1080.0 - h, 1920.0, h)
 }
 
 pub struct PlayerScreen {
@@ -52,6 +215,11 @@ pub struct PlayerScreen {
     hud_focus: std::cell::Cell<usize>,
     hud_rects: std::cell::RefCell<Vec<(Ctrl, Rect)>>,
     last_phase: std::cell::Cell<u8>,
+    /// Set when BACK handed the playback to the mini player; Unmount must not stop it then.
+    minimized: std::cell::Cell<bool>,
+    ticker: std::cell::RefCell<TickerCache>,
+    chatopts_focus: std::cell::Cell<usize>,
+    chatopts_prev: std::cell::Cell<bool>,
 }
 
 fn phase_tag(p: &Phase) -> u8 {
@@ -74,6 +242,10 @@ impl PlayerScreen {
             hud_focus: std::cell::Cell::new(0),
             hud_rects: std::cell::RefCell::new(Vec::new()),
             last_phase: std::cell::Cell::new(0),
+            minimized: std::cell::Cell::new(false),
+            ticker: std::cell::RefCell::new(TickerCache::default()),
+            chatopts_focus: std::cell::Cell::new(0),
+            chatopts_prev: std::cell::Cell::new(false),
         }
     }
 
@@ -87,17 +259,34 @@ impl PlayerScreen {
         until != 0 && (now.wrapping_sub(until) as i32) < 0
     }
 
+    /// True while the ticker has any item on screen or waiting to enter from the right.
+    fn ticker_wants_frames(&self) -> bool {
+        self.ticker.borrow().items.iter().any(|it| it.x + it.width > -40.0)
+    }
+
     fn activate(&mut self, i: usize, v: &PlayerView, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>) {
-        let ctrls = controls(v);
+        let chat_open = cx.views.store.chat.open && v.chat_available;
+        let can_write = v.live && cx.views.store.signed_in && chat_open;
+        let ctrls = controls(v, chat_open, can_write);
         let Some(c) = ctrls.get(i).copied() else { return };
         match c {
             Ctrl::Pause => fx.push(Fx::App(AppFx::TogglePause)),
             Ctrl::Chat => fx.push(Fx::App(AppFx::ToggleChat)),
+            Ctrl::Write => fx.push(Fx::Nav(NavOp::Present(Arg::ChatInput))),
             Ctrl::Quality => fx.push(Fx::Nav(NavOp::Present(Arg::Menu(MenuKind::Quality)))),
             Ctrl::Options => fx.push(Fx::Nav(NavOp::Present(Arg::Menu(MenuKind::PlayerOptions)))),
         }
         self.show_hud(cx.views.now_ms);
     }
+}
+
+fn chat_input_rect(panel: Rect) -> Rect {
+    Rect::new(panel.x + 14.0, panel.y + panel.h - 74.0, panel.w - 28.0, 60.0)
+}
+
+fn chat_send_rect(panel: Rect) -> Rect {
+    let r = chat_input_rect(panel);
+    Rect::new(r.x + r.w - 52.0, r.y + 8.0, 44.0, 44.0)
 }
 
 impl Machine<TwHost> for PlayerScreen {
@@ -114,7 +303,9 @@ impl Machine<TwHost> for PlayerScreen {
                 return Handled::Yes;
             }
             ScreenEvent::Unmount => {
-                fx.push(Fx::App(AppFx::StopPlay));
+                if !self.minimized.get() {
+                    fx.push(Fx::App(AppFx::StopPlay));
+                }
                 return Handled::Yes;
             }
             ScreenEvent::Async(..) => {
@@ -133,13 +324,59 @@ impl Machine<TwHost> for PlayerScreen {
                     fx.invalidate(plx_machine::present::Provenance::Lifecycle);
                 }
                 // While the HUD is up keep frames coming so the progress bar and the HUD's
-                // auto-hide update (chat messages ask for their own frames from the chat thread).
+                // auto-hide update; chat messages ask for their own frames from the chat thread,
+                // and the single-line ticker scrolls continuously.
                 if self.hud_shown(now) && matches!(v.phase, Phase::Playing) {
+                    ui::animating();
+                }
+                if cx.views.store.settings.chat_ticker
+                    && cx.views.store.chat.open
+                    && v.chat_available
+                    && matches!(v.phase, Phase::Playing | Phase::Idle)
+                    && self.ticker_wants_frames()
+                {
                     ui::animating();
                 }
                 return Handled::Yes;
             }
             _ => {}
+        }
+        // The in-player chat options panel: keys and pointer drive the panel, the live player and
+        // chat keep drawing and updating underneath it.
+        if cx.views.store.chat_options_open && v.chat_available {
+            if !self.chatopts_prev.replace(true) {
+                self.chatopts_focus.set(0);
+            }
+            let focus = self.chatopts_focus.get().min(crate::screens::chatoptions::ROW_COUNT - 1);
+            match ev {
+                ScreenEvent::Input(InputEvent { kind: InputKind::Key { key, edge: Edge::Down, .. }, .. }) => {
+                    match key {
+                        Key::Up => self.chatopts_focus.set(focus.saturating_sub(1)),
+                        Key::Down => self.chatopts_focus.set((focus + 1).min(crate::screens::chatoptions::ROW_COUNT - 1)),
+                        Key::Left => crate::screens::chatoptions::apply(focus, -1, cx, fx),
+                        Key::Right | Key::Ok => crate::screens::chatoptions::apply(focus, 1, cx, fx),
+                        Key::Back => {
+                            self.chatopts_prev.set(false);
+                            fx.push(Fx::App(AppFx::SetChatOptions(false)));
+                        }
+                        _ => {}
+                    }
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                    return Handled::Yes;
+                }
+                ScreenEvent::Input(InputEvent { kind: InputKind::Click { x, y, .. }, .. }) => {
+                    if let Some(i) = crate::screens::chatoptions::row_at(cx.views.store.settings.chat_right, *x, *y) {
+                        self.chatopts_focus.set(i);
+                        crate::screens::chatoptions::apply(i, 1, cx, fx);
+                    }
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                    return Handled::Yes;
+                }
+                ScreenEvent::Input(_) => return Handled::Yes,
+                _ => {}
+            }
+        } else {
+            self.chatopts_prev.set(false);
         }
         let failed = v.phase.failed().is_some();
         let ended = v.phase == Phase::Ended;
@@ -175,7 +412,9 @@ impl Machine<TwHost> for PlayerScreen {
                 }
             }
             let shown = self.hud_shown(now);
-            let ctrls = controls(v);
+            let chat_open = cx.views.store.chat.open && v.chat_available;
+            let can_write = v.live && cx.views.store.signed_in && chat_open;
+            let ctrls = controls(v, chat_open, can_write);
             match key {
                 Key::Back if shown => {
                     self.hud_until.set(now.wrapping_sub(1));
@@ -183,7 +422,19 @@ impl Machine<TwHost> for PlayerScreen {
                     ui::animating();
                     return Handled::Yes;
                 }
-                Key::Back => return Handled::No,
+                Key::Back => {
+                    // Leaving the player with PiP enabled hands the playing video to the mini
+                    // player (the dispatcher pops the screen; Unmount keeps the playback).
+                    if cx.views.store.settings.pip_enabled
+                        && v.target.is_some()
+                        && matches!(v.phase, Phase::Playing | Phase::Loading)
+                    {
+                        self.minimized.set(true);
+                        fx.push(Fx::App(AppFx::EnterPip));
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                    }
+                    return Handled::No;
+                }
                 Key::Ok if shown => {
                     let i = self.hud_focus.get().min(ctrls.len().saturating_sub(1));
                     self.activate(i, v, cx, fx);
@@ -228,8 +479,46 @@ impl Machine<TwHost> for PlayerScreen {
             if failed || ended {
                 return Handled::Yes;
             }
+            let chat_open = cx.views.store.chat.open && v.chat_available;
+            let can_write = v.live && cx.views.store.signed_in;
+            let st = &cx.views.store.settings;
+            // The single-line ticker opens the keyboard when clicked (if the viewer can write).
+            if chat_open && st.chat_ticker {
+                let bar = ticker_bar_rect(st);
+                if *x >= bar.x && *x <= bar.x + bar.w && *y >= bar.y && *y <= bar.y + bar.h {
+                    if can_write {
+                        fx.push(Fx::Nav(NavOp::Present(Arg::ChatInput)));
+                    } else if v.live {
+                        fx.push(Fx::App(AppFx::Toast(crate::i18n::tr("Sign in to write in chat").to_string())));
+                    }
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                    return Handled::Yes;
+                }
+            }
+            // The chat input bar opens the on-screen keyboard (and its Send button posts at once).
+            if chat_open && !st.chat_ticker {
+                let pa = crate::player::chat_panel_rect(st);
+                let panel = Rect::new(pa[0], pa[1], pa[2], pa[3]);
+                let input = chat_input_rect(panel);
+                if *x >= input.x && *x <= input.x + input.w && *y >= input.y && *y <= input.y + input.h {
+                    if can_write {
+                        let send = chat_send_rect(panel);
+                        if cx.views.store.chat.draft.trim().is_empty() {
+                            fx.push(Fx::Nav(NavOp::Present(Arg::ChatInput)));
+                        } else if *x >= send.x && *x <= send.x + send.w && *y >= send.y && *y <= send.y + send.h {
+                            fx.push(Fx::App(AppFx::SendChat(cx.views.store.chat.draft.clone())));
+                        } else {
+                            fx.push(Fx::Nav(NavOp::Present(Arg::ChatInput)));
+                        }
+                    } else if v.live {
+                        fx.push(Fx::App(AppFx::Toast(crate::i18n::tr("Sign in to write in chat").to_string())));
+                    }
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                    return Handled::Yes;
+                }
+            }
             if self.hud_shown(now) {
-                let ctrls = controls(v);
+                let ctrls = controls(v, chat_open, can_write && chat_open);
                 let hit = self.hud_rects.borrow().iter().find(|(_, r)| *x >= r.x && *x <= r.x + r.w && *y >= r.y && *y <= r.y + r.h).map(|(c, _)| *c);
                 if let Some(i) = hit.and_then(|c| ctrls.iter().position(|x| *x == c)) {
                     self.activate(i, v, cx, fx);
@@ -275,25 +564,17 @@ impl Focusable<TwHost> for PlayerScreen {
 
 fn fmt_time_local(ts_ms: u64) -> String {
     let secs = (ts_ms / 1000) as i64;
-    let off = {
+    #[cfg(windows)]
+    let off = crate::sim::local_offset_secs();
+    #[cfg(not(windows))]
+    let off: i64 = unsafe {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let (t, _) = common::local_clock();
-        let _ = t;
-        #[cfg(windows)]
-        {
-            crate::sim::local_offset_secs()
-        }
-        #[cfg(not(windows))]
-        {
-            unsafe {
-                let t = now as libc::time_t;
-                let mut tm: libc::tm = std::mem::zeroed();
-                if libc::localtime_r(&t, &mut tm).is_null() {
-                    0i64
-                } else {
-                    tm.tm_gmtoff as i64
-                }
-            }
+        let t = now as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            0
+        } else {
+            tm.tm_gmtoff as i64
         }
     };
     let local = secs + off;
@@ -421,23 +702,72 @@ fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::
     let mut pieces: Vec<PlacedPiece> = Vec::new();
     let (mut x, mut y) = (0.0f32, 0.0f32);
     for (p, _) in toks {
-        if let Piece::Text { s, .. } = &p {
-            if s == "\n" {
-                x = 0.0;
-                y += line_h;
-                continue;
+        match p {
+            Piece::Text { s, color, bold, size } => {
+                if s == "\n" {
+                    x = 0.0;
+                    y += line_h;
+                    continue;
+                }
+                // Lay the token out, splitting it at character boundaries whenever it does
+                // not fit in the room left on the current line. This covers pastas without
+                // spaces ("STROGOKING2026STROGOKING2026\u{2026}") as well as ordinary long
+                // messages: a word that fits on a fresh line moves there whole, a word
+                // wider than the panel is broken across as many lines as it needs.
+                let mut rest = s.as_str();
+                while !rest.is_empty() {
+                    let room = max_w - x;
+                    let rw = ui::text_width(m, rest, size, bold);
+                    if rw <= room {
+                        pieces.push(PlacedPiece {
+                            x,
+                            y,
+                            w: rw,
+                            piece: Piece::Text { s: rest.to_string(), color, bold, size },
+                        });
+                        x += rw;
+                        break;
+                    }
+                    if x > 0.0 && rw <= max_w {
+                        x = 0.0;
+                        y += line_h;
+                        continue;
+                    }
+                    let mut n = if room > 0.0 { ui::fit_prefix(m, rest, room, size, bold) } else { 0 };
+                    if n == 0 {
+                        if x > 0.0 {
+                            x = 0.0;
+                            y += line_h;
+                            continue;
+                        }
+                        n = rest.chars().next().map_or(rest.len(), |c| c.len_utf8());
+                    }
+                    let head_w = ui::text_width(m, &rest[..n], size, bold);
+                    let (head, tail) = rest.split_at(n);
+                    pieces.push(PlacedPiece {
+                        x,
+                        y,
+                        w: head_w,
+                        piece: Piece::Text { s: head.to_string(), color, bold, size },
+                    });
+                    x += head_w;
+                    rest = tail;
+                    if !rest.is_empty() {
+                        x = 0.0;
+                        y += line_h;
+                    }
+                }
+            }
+            other => {
+                let w = piece_width(m, &other);
+                if x + w > max_w && x > 0.0 {
+                    x = 0.0;
+                    y += line_h;
+                }
+                pieces.push(PlacedPiece { x, y, w, piece: other });
+                x += w;
             }
         }
-        let w = piece_width(m, &p);
-        if w > max_w && pieces.is_empty() {
-            // a single very wide word: draw cut; skip exact handling
-        }
-        if x + w > max_w && x > 0.0 {
-            x = 0.0;
-            y += line_h;
-        }
-        pieces.push(PlacedPiece { x, y, w, piece: p });
-        x += w;
     }
     // A space token at a line start looks odd; harmless.
     let height = y + line_h + 4.0;
@@ -445,21 +775,98 @@ fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::
 }
 
 impl PlayerScreen {
+    /// The single-line chat ticker: recent messages joined with bullets, scrolling right to left
+    /// along a translucent bar at the bottom of the picture.
+    fn draw_ticker(&self, p: plx_ui::Painter, cx: &Cx<'_, TwHost>, m: &dyn plx_machine::machine::Measure, s: &Settings) {
+        let chat = &cx.views.store.chat;
+        let bar = ticker_bar_rect(s);
+        let bg = crate::player::chat_bg(s);
+        let a = (s.chat_opacity as f32 / 100.0 * 0.85).clamp(0.20, 0.94);
+        ui::fill(p, bar, 0.0, [bg[0], bg[1], bg[2], a]);
+        ui::fill(p, Rect::new(0.0, bar.y, 1920.0, 1.5), 0.0, [1.0, 1.0, 1.0, 0.18]);
+        let now = cx.views.now_ms;
+        let mut cache = self.ticker.borrow_mut();
+        ticker_sync(&mut cache, chat, s, m);
+        let dt = if cache.last_ms == 0 { 0.0 } else { now.wrapping_sub(cache.last_ms).min(100) as f32 / 1000.0 };
+        cache.last_ms = now;
+        if dt > 0.0 {
+            // Faster when a busy chat has piled up a backlog off the right edge, so
+            // the queue drains in seconds and the bar never sits empty waiting for
+            // messages that are already queued far away.
+            let speed = ticker_speed(&cache.items);
+            for it in cache.items.iter_mut() {
+                it.x -= dt * speed;
+            }
+        }
+        while cache.items.front().is_some_and(|it| it.x + it.width < -40.0) {
+            cache.items.pop_front();
+        }
+        if cache.items.is_empty() {
+            let msg = if chat.entries.is_empty() {
+                if chat.status.is_empty() {
+                    crate::i18n::tr("No messages yet")
+                } else {
+                    crate::i18n::tr(&chat.status)
+                }
+            } else {
+                crate::i18n::tr("Chat")
+            };
+            ui::text_raw(p, msg, 24.0, bar.y + (bar.h - 24.0 * 1.3) / 2.0, 24, [1.0, 1.0, 1.0, 0.45], ui::ALIGN_LEFT, false);
+            return;
+        }
+        let n = cache.items.len();
+        for (i, it) in cache.items.iter().enumerate() {
+            if it.x + it.width < -20.0 || it.x > 1940.0 {
+                continue;
+            }
+            for (px, w, piece) in &it.pieces {
+                let x = it.x + *px;
+                if x + *w < -20.0 || x > 1940.0 {
+                    continue;
+                }
+                match piece {
+                    Piece::Text { s: t, color, bold, size } => {
+                        if t != "\n" {
+                            let py = bar.y + (bar.h - *size as f32 * 1.30) / 2.0;
+                            ui::text_raw(p, t, x, py, *size, *color, ui::ALIGN_LEFT, *bold);
+                        }
+                    }
+                    Piece::Image { url, size, rad } => {
+                        let r = Rect::new(x, bar.y + (bar.h - *size) / 2.0, *size, *size);
+                        if !ui::image(p, url, r, *rad, (72, 72)) {
+                            ui::fill(p, r, *rad, [1.0, 1.0, 1.0, 0.10]);
+                        }
+                    }
+                }
+            }
+            // A dot between consecutive messages.
+            if i + 1 < n {
+                let dx = it.x + it.width + TICKER_GAP / 2.0 - 3.0;
+                if dx > -10.0 && dx < 1930.0 {
+                    ui::fill(p, Rect::new(dx, bar.y + bar.h / 2.0 - 3.0, 6.0, 6.0), 3.0, [1.0, 1.0, 1.0, 0.32]);
+                }
+            }
+        }
+    }
+
     fn draw_chat(&self, p: plx_ui::Painter, cx: &Cx<'_, TwHost>, m: &dyn plx_machine::machine::Measure, panel: Rect, s: &Settings, overlay: bool) {
         let chat = &cx.views.store.chat;
         let a = if overlay { (s.chat_opacity as f32 / 100.0 * 0.80).clamp(0.15, 0.92) } else { 1.0 };
-        ui::fill(p, panel, 0.0, [0.045, 0.045, 0.062, a]);
-        let border_x = if s.chat_right { panel.x } else { panel.x + panel.w - 1.0 };
-        ui::fill(p, Rect::new(border_x, panel.y, 1.5, panel.h), 0.0, [1.0, 1.0, 1.0, 0.14]);
+        let bg = crate::player::chat_bg(s);
+        let rad = if panel.h >= 1079.0 { 0.0 } else { 18.0 };
+        ui::fill(p, panel, rad, [bg[0], bg[1], bg[2], a]);
+        p.rring(panel, rad, 1.4, [1.0, 1.0, 1.0, 0.14]);
         // Header.
-        let text_a = if overlay { 1.0 } else { 1.0 };
-        ui::text_raw(p, "Chat", panel.x + 18.0, panel.y + 18.0, 30, [1.0, 1.0, 1.0, text_a], ui::ALIGN_LEFT, true);
+        ui::text_raw(p, "Chat", panel.x + 18.0, panel.y + 18.0, 30, [1.0, 1.0, 1.0, 1.0], ui::ALIGN_LEFT, true);
         if !chat.status.is_empty() {
             let st = crate::i18n::tr(&chat.status);
             ui::text_raw(p, st, panel.x + panel.w - 18.0, panel.y + 24.0, 20, [1.0, 1.0, 1.0, 0.45], ui::ALIGN_RIGHT, false);
         }
         ui::fill(p, Rect::new(panel.x + 14.0, panel.y + 62.0, panel.w - 28.0, 1.0), 0.0, [1.0, 1.0, 1.0, 0.12]);
-        let area = Rect::new(panel.x + 14.0, panel.y + 70.0, panel.w - 28.0, panel.h - 70.0 - 12.0);
+        let live = cx.views.player.live;
+        let can_write = live && cx.views.store.signed_in;
+        let input = chat_input_rect(panel);
+        let area = Rect::new(panel.x + 14.0, panel.y + 70.0, panel.w - 28.0, (panel.h - 70.0 - 86.0).max(60.0));
         let max_w = area.w - 6.0;
         // Lay out from the newest message back until the panel is full.
         let mut prepared: Vec<PreparedEntry> = Vec::new();
@@ -499,6 +906,29 @@ impl PlayerScreen {
             let msg = if chat.status.is_empty() { crate::i18n::tr("No messages yet") } else { crate::i18n::tr(&chat.status) };
             ui::text_raw(p, msg, area.x + area.w / 2.0, area.y + area.h / 2.0, 24, [1.0, 1.0, 1.0, 0.4], ui::ALIGN_CENTER, false);
         }
+        // Input bar: writes to live chat when signed in; read-only hints otherwise.
+        ui::fill(p, input, 14.0, [1.0, 1.0, 1.0, 0.10]);
+        let acc = ui::accent();
+        if can_write {
+            p.rring(input, 14.0, 1.2, [acc[0], acc[1], acc[2], 0.38]);
+            let send = chat_send_rect(panel);
+            let room = send.x - input.x - 16.0;
+            if chat.draft.is_empty() {
+                ui::text_cut(p, m, crate::i18n::tr("Write a message…"), input.x + 14.0, input.y + 13.0, room, 25, [1.0, 1.0, 1.0, 0.42], ui::ALIGN_LEFT, false);
+            } else {
+                ui::text_cut(p, m, &chat.draft, input.x + 14.0, input.y + 11.0, room, 27, ui::WHITE, ui::ALIGN_LEFT, false);
+            }
+            let fill = if chat.draft.trim().is_empty() { [1.0, 1.0, 1.0, 0.12] } else { ui::accent() };
+            ui::fill(p, send, 22.0, fill);
+            ui::icon::draw(p, ui::icon::Kind::Send, Rect::new(send.x + 11.0, send.y + 11.0, 22.0, 22.0), if chat.draft.trim().is_empty() { [1.0, 1.0, 1.0, 0.45] } else { ui::WHITE }, true);
+        } else {
+            let hint = if live {
+                crate::i18n::tr("Sign in to write in chat")
+            } else {
+                crate::i18n::tr("Chat replay is read-only")
+            };
+            ui::text_cut(p, m, hint, input.x + 14.0, input.y + 15.0, input.w - 28.0, 23, [1.0, 1.0, 1.0, 0.42], ui::ALIGN_LEFT, false);
+        }
     }
 }
 
@@ -521,9 +951,10 @@ impl Screen<TwHost> for PlayerScreen {
         let v = cx.views.player;
         let s = &cx.views.store.settings;
         let chat_open = cx.views.store.chat.open && v.chat_available;
-        let vr_arr = crate::player::video_rect(chat_open, s.chat_overlay, s.chat_right, s.chat_size);
+        let panel_chat = chat_open && !s.chat_ticker;
+        let vr_arr = crate::player::video_rect(panel_chat, s.chat_overlay, s.chat_right, s.chat_size);
         let vr = Rect::new(vr_arr[0] as f32, vr_arr[1] as f32, vr_arr[2] as f32, vr_arr[3] as f32);
-        let beside = chat_open && !s.chat_overlay;
+        let beside = panel_chat && !s.chat_overlay;
         if beside {
             let bg = [0.052, 0.052, 0.068, 1.0];
             ui::fill(p, Rect::new(0.0, 0.0, 1920.0, vr.y), 0.0, bg);
@@ -540,10 +971,10 @@ impl Screen<TwHost> for PlayerScreen {
                 ui::text_cut(p, m, &v.title, vr.x + vr.w / 2.0, vr.y + vr.h / 2.0 + 6.0, vr.w - 120.0, 30, [1.0, 1.0, 1.0, 0.62], ui::ALIGN_CENTER, true);
             }
         }
-        // Chat panel.
-        if chat_open {
-            let cw = crate::player::chat_width(s.chat_size);
-            let panel = Rect::new(if s.chat_right { 1920.0 - cw } else { 0.0 }, 0.0, cw, 1080.0);
+        // Chat panel: the chosen side, vertical anchor and height. The ticker draws along the bottom.
+        if panel_chat {
+            let pa = crate::player::chat_panel_rect(s);
+            let panel = Rect::new(pa[0], pa[1], pa[2], pa[3]);
             self.draw_chat(p, cx, m, panel, s, !beside);
         }
         // Loading: the picture is not up yet (a live stream waits for its first clean segment while
@@ -551,7 +982,7 @@ impl Screen<TwHost> for PlayerScreen {
         if matches!(v.phase, Phase::Loading) {
             let (lx, ly, lw, lh) = if beside {
                 (vr.x, vr.y, vr.w, vr.h)
-            } else if chat_open {
+            } else if panel_chat {
                 let cw = crate::player::chat_width(s.chat_size);
                 if s.chat_right {
                     (0.0, 0.0, 1920.0 - cw, 1080.0)
@@ -596,13 +1027,14 @@ impl Screen<TwHost> for PlayerScreen {
         // HUD. Its horizontal span is the picture's: the whole screen without chat, left of the
         // chat panel when the chat overlays the right side (or right of it on the left), and the
         // 16:9 picture itself when the chat sits beside it.
-        let shown = self.hud_shown(now);
-        let cw = if chat_open { crate::player::chat_width(s.chat_size) } else { 0.0 };
+        let chatopts = cx.views.store.chat_options_open && v.chat_available;
+        let shown = self.hud_shown(now) && !chatopts;
+        let cw = if panel_chat { crate::player::chat_width(s.chat_size) } else { 0.0 };
         let (hud_x, hud_w) = if beside {
             (vr.x, vr.w)
-        } else if chat_open && s.chat_right {
+        } else if panel_chat && s.chat_right {
             (0.0, 1920.0 - cw)
-        } else if chat_open {
+        } else if panel_chat {
             (cw, 1920.0 - cw)
         } else {
             (0.0, 1920.0)
@@ -660,7 +1092,8 @@ impl Screen<TwHost> for PlayerScreen {
                 ui::text(p, "LIVE", x0 + 56.0, 866.0, 24, ui::accent(), ui::ALIGN_LEFT, true);
             }
             // Controls row.
-            let ctrls = controls(v);
+            let can_write = v.live && cx.views.store.signed_in;
+            let ctrls = controls(v, chat_open, can_write);
             let focus = self.hud_focus.get().min(ctrls.len().saturating_sub(1));
             let mut x = x0 + 56.0;
             let y = 930.0;
@@ -681,6 +1114,7 @@ impl Screen<TwHost> for PlayerScreen {
                         let label = if !cx.views.store.chat.open && unread > 0 { format!("{base} \u{00B7} {unread}") } else { base };
                         (ui::icon::Kind::Chat, label, 0.0)
                     }
+                    Ctrl::Write => (ui::icon::Kind::Send, crate::i18n::tr("Write").to_string(), 0.0),
                     Ctrl::Quality => (ui::icon::Kind::Expand, crate::i18n::trf("Quality: {}", &[&v.quality]), 0.0),
                     Ctrl::Options => (ui::icon::Kind::Gear, crate::i18n::tr("Options").to_string(), 0.0),
                 };
@@ -713,8 +1147,164 @@ impl Screen<TwHost> for PlayerScreen {
                 ui::text_raw(p, &label, r.x + 48.0, r.y + 9.0, 24, ui::WHITE, ui::ALIGN_LEFT, true);
             }
         }
+        if chat_open && s.chat_ticker {
+            self.draw_ticker(p, cx, m, s);
+        }
+        if chatopts {
+            crate::screens::chatoptions::draw(p, m, cx, self.chatopts_focus.get());
+        }
+        common::toast(p, cx);
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::VideoPlane
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plx_machine::machine::Measure;
+    use std::ffi::CStr;
+
+    /// Fixed-width stand-in: 0.5 px per point of size per character.
+    struct Fixed;
+    impl Measure for Fixed {
+        fn width(&self, s: &CStr, sz: i32, _bold: bool) -> f32 {
+            s.to_string_lossy().chars().count() as f32 * sz as f32 * 0.5
+        }
+        fn cap_h(&self, sz: i32) -> f32 {
+            sz as f32 * 0.75
+        }
+        fn line_h(&self, sz: i32) -> f32 {
+            sz as f32 * 1.2
+        }
+    }
+
+    #[test]
+    fn an_unbroken_long_word_wraps_inside_the_chat_panel() {
+        let s = Settings::default();
+        let entry = ChatEntry::Msg {
+            id: "1".into(),
+            login: "viewer".into(),
+            name: "viewer".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text("STROGOKING2026STROGOKING2026STROGOKING2026".repeat(4))],
+            ts_ms: 0,
+            action: false,
+            notice: false,
+        };
+        let max_w = 150.0;
+        let pe = prepare_entry(&entry, &s, &Fixed, max_w);
+        assert!(pe.pieces.len() > 3, "long word must be split into several pieces");
+        for p in &pe.pieces {
+            assert!(p.w <= max_w + 0.01, "piece wider than the panel: {}", p.w);
+            assert!(p.x + p.w <= max_w + 0.01, "piece runs past the panel edge: {} + {}", p.x, p.w);
+        }
+        assert!(pe.height > 40.0, "the message must occupy several lines");
+    }
+
+    #[test]
+    fn a_long_word_in_the_middle_of_a_message_also_wraps() {
+        let s = Settings::default();
+        let pasta = "STROGOKING2026".repeat(12);
+        let entry = ChatEntry::Msg {
+            id: "2".into(),
+            login: "viewer".into(),
+            name: "viewer".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text(format!("hello {pasta} tail words"))],
+            ts_ms: 0,
+            action: false,
+            notice: false,
+        };
+        let max_w = 150.0;
+        let pe = prepare_entry(&entry, &s, &Fixed, max_w);
+        for p in &pe.pieces {
+            assert!(p.x + p.w <= max_w + 0.01, "piece runs past the panel edge: {} + {}", p.x, p.w);
+        }
+        // Nothing is lost: every character of the body survives somewhere in the layout.
+        let joined: String = pe
+            .pieces
+            .iter()
+            .filter_map(|p| match &p.piece {
+                Piece::Text { s, .. } => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(joined.contains(&pasta), "the long word must be laid out in full");
+        assert!(joined.contains("tail words"), "words after the long word must survive");
+        assert!(pe.height > 60.0, "the message must occupy several lines");
+    }
+
+    #[test]
+    fn ticker_appends_without_resetting_when_the_history_drains() {
+        let s = Settings::default();
+        let msg = |id: u32| ChatEntry::Msg {
+            id: id.to_string(),
+            login: "viewer".into(),
+            name: "viewer".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text(format!("m{id}"))],
+            ts_ms: 0,
+            action: false,
+            notice: false,
+        };
+        let mut chat = crate::store::ChatView::default();
+        // Past the 250-entry cap: every push drains the oldest entry from the front.
+        for i in 0..260 {
+            chat.push(msg(i));
+        }
+        let mut cache = TickerCache::default();
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        let n = cache.items.len();
+        let first_x = cache.items.front().unwrap().x;
+        assert!(n >= 2, "ticker should start with the recent messages queued");
+
+        chat.push(msg(260));
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        assert_eq!(cache.items.len(), n + 1, "the new message must append, not reset the ticker");
+        assert_eq!(cache.items.front().unwrap().x, first_x, "queued messages must not jump position");
+
+        chat.push(msg(261));
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        assert_eq!(cache.items.len(), n + 2);
+        assert_eq!(cache.items.front().unwrap().x, first_x);
+    }
+
+    #[test]
+    fn ticker_speeds_up_with_backlog_and_drops_nothing() {
+        let s = Settings::default();
+        let msg = |id: u32| ChatEntry::Msg {
+            id: id.to_string(),
+            login: "viewer".into(),
+            name: "viewer".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text(format!("m{id}"))],
+            ts_ms: 0,
+            action: false,
+            notice: false,
+        };
+        let mut chat = crate::store::ChatView::default();
+        chat.push(msg(1));
+        let mut cache = TickerCache::default();
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        assert_eq!(ticker_speed(&cache.items), TICKER_SPEED, "no backlog: base speed");
+
+        // One message on screen, one far beyond the right edge (busy-chat backlog).
+        cache.items.front_mut().unwrap().x = 1000.0;
+        cache.items.push_back(TickerItem { width: 500.0, x: 6000.0, pieces: Vec::new() });
+        let fast = ticker_speed(&cache.items);
+        assert!(fast > TICKER_SPEED * 4.0, "backlog must speed the ticker up, got {fast}");
+        assert!(fast <= TICKER_MAX_SPEED);
+
+        chat.push(msg(2));
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        assert_eq!(cache.items.front().unwrap().x, 1000.0, "the visible message must stay");
+        assert_eq!(cache.items.len(), 3, "nothing is dropped: the new message queues behind");
+        assert_eq!(cache.items.back().unwrap().x, 6000.0 + 500.0 + TICKER_GAP);
     }
 }

@@ -279,6 +279,8 @@ pub struct ChatView {
     /// Bumped on every change (the panel redraws on it).
     pub version: u32,
     pub read_only: bool,
+    /// Message being composed in the chat input bar / keyboard overlay.
+    pub draft: String,
 }
 
 impl ChatView {
@@ -324,6 +326,8 @@ pub struct Store {
     /// The many-unfollowed toggle? (reserved)
     pub toast: Option<(String, u32)>,
     pub chat: ChatView,
+    /// The in-player chat options panel is open over the playing picture.
+    pub chat_options_open: bool,
     pub favorites_rev: u32,
     pub history_rev: u32,
     pub next_elem: u32,
@@ -347,6 +351,7 @@ impl Store {
             follow_state: HashMap::new(),
             toast: None,
             chat: ChatView::default(),
+            chat_options_open: false,
             favorites_rev: 0,
             history_rev: 0,
             next_elem: 1,

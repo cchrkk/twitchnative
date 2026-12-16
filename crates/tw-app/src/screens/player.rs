@@ -52,6 +52,18 @@ const TICKER_SPEED: f32 = 115.0;
 const TICKER_RECENT_W: f32 = 1700.0;
 const TICKER_RECENT_N: usize = 5;
 const TICKER_MAX_ITEMS: usize = 24;
+/// Fastest the ticker scrolls when a busy chat piles up a backlog (px/s). The
+/// speed grows with the backlog so the queue drains instead of the newest
+/// messages waiting far off the right edge while the bar sits empty.
+const TICKER_MAX_SPEED: f32 = 950.0;
+
+/// Current scroll speed: the base speed plus a share of the backlog still off
+/// the right edge, so a flood of messages drains in a few seconds (decaying
+/// backlog) instead of minutes, without dropping any message.
+fn ticker_speed(items: &std::collections::VecDeque<TickerItem>) -> f32 {
+    let pending = items.back().map(|b| (b.x + b.width - 1920.0).max(0.0)).unwrap_or(0.0);
+    (TICKER_SPEED + pending / 8.0).min(TICKER_MAX_SPEED)
+}
 
 struct TickerItem {
     width: f32,
@@ -175,7 +187,14 @@ fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Setti
         cache.last_key = ticker_entry_key(entries.last().unwrap());
     }
     while cache.items.len() > TICKER_MAX_ITEMS {
-        cache.items.pop_front();
+        // Drop from the back (not yet entered) rather than the front: popping the
+        // front used to delete the messages currently on screen, leaving the bar
+        // empty until the rest of the queue scrolled in.
+        if cache.items.front().is_some_and(|f| f.x + f.width < 0.0) {
+            cache.items.pop_front();
+        } else {
+            cache.items.pop_back();
+        }
     }
 }
 
@@ -771,8 +790,12 @@ impl PlayerScreen {
         let dt = if cache.last_ms == 0 { 0.0 } else { now.wrapping_sub(cache.last_ms).min(100) as f32 / 1000.0 };
         cache.last_ms = now;
         if dt > 0.0 {
+            // Faster when a busy chat has piled up a backlog off the right edge, so
+            // the queue drains in seconds and the bar never sits empty waiting for
+            // messages that are already queued far away.
+            let speed = ticker_speed(&cache.items);
             for it in cache.items.iter_mut() {
-                it.x -= dt * TICKER_SPEED;
+                it.x -= dt * speed;
             }
         }
         while cache.items.front().is_some_and(|it| it.x + it.width < -40.0) {
@@ -1249,5 +1272,39 @@ mod tests {
         ticker_sync(&mut cache, &chat, &s, &Fixed);
         assert_eq!(cache.items.len(), n + 2);
         assert_eq!(cache.items.front().unwrap().x, first_x);
+    }
+
+    #[test]
+    fn ticker_speeds_up_with_backlog_and_drops_nothing() {
+        let s = Settings::default();
+        let msg = |id: u32| ChatEntry::Msg {
+            id: id.to_string(),
+            login: "viewer".into(),
+            name: "viewer".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text(format!("m{id}"))],
+            ts_ms: 0,
+            action: false,
+            notice: false,
+        };
+        let mut chat = crate::store::ChatView::default();
+        chat.push(msg(1));
+        let mut cache = TickerCache::default();
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        assert_eq!(ticker_speed(&cache.items), TICKER_SPEED, "no backlog: base speed");
+
+        // One message on screen, one far beyond the right edge (busy-chat backlog).
+        cache.items.front_mut().unwrap().x = 1000.0;
+        cache.items.push_back(TickerItem { width: 500.0, x: 6000.0, pieces: Vec::new() });
+        let fast = ticker_speed(&cache.items);
+        assert!(fast > TICKER_SPEED * 4.0, "backlog must speed the ticker up, got {fast}");
+        assert!(fast <= TICKER_MAX_SPEED);
+
+        chat.push(msg(2));
+        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        assert_eq!(cache.items.front().unwrap().x, 1000.0, "the visible message must stay");
+        assert_eq!(cache.items.len(), 3, "nothing is dropped: the new message queues behind");
+        assert_eq!(cache.items.back().unwrap().x, 6000.0 + 500.0 + TICKER_GAP);
     }
 }

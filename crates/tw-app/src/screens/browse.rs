@@ -98,17 +98,45 @@ impl StackPage<TwHost> for Rows {
 
 #[derive(Clone, Debug, PartialEq)]
 enum NavItem {
+    NowPlaying,
     Account,
     Search,
     Section(Section),
     Settings,
 }
 
-fn nav_items() -> Vec<NavItem> {
-    let mut v = vec![NavItem::Account, NavItem::Search];
-    v.extend(Section::ALL.iter().map(|s| NavItem::Section(*s)));
-    v.push(NavItem::Settings);
+fn nav_items(cx: &Cx<'_, TwHost>) -> Vec<NavItem> {
+    let s = &cx.views.store.settings;
+    let mut v = Vec::new();
+    if cx.views.pip {
+        v.push(NavItem::NowPlaying);
+    }
+    if s.sidebar_account {
+        v.push(NavItem::Account);
+    }
+    if s.sidebar_search {
+        v.push(NavItem::Search);
+    }
+    for sec in Section::ALL {
+        if s.section_enabled(*sec) {
+            v.push(NavItem::Section(*sec));
+        }
+    }
+    if s.sidebar_settings {
+        v.push(NavItem::Settings);
+    }
+    if v.is_empty() {
+        v.push(NavItem::Settings);
+    }
     v
+}
+
+fn first_enabled_section(cx: &Cx<'_, TwHost>) -> Section {
+    Section::ALL
+        .iter()
+        .copied()
+        .find(|s| cx.views.store.settings.section_enabled(*s))
+        .unwrap_or(Section::Home)
 }
 
 fn icon_of(s: Section) -> ui::icon::Kind {
@@ -154,7 +182,9 @@ pub struct BrowseScreen {
 
 impl BrowseScreen {
     pub fn new(entry: EntryId, cx: &Cx<'_, TwHost>) -> Self {
-        let section = Section::from_key(&cx.views.store.settings.start_page).unwrap_or(Section::Home);
+        let section = Section::from_key(&cx.views.store.settings.start_page)
+            .filter(|s| cx.views.store.settings.section_enabled(*s))
+            .unwrap_or_else(|| first_enabled_section(cx));
         let nav = VList { entry, group: G_NAV, base: NAV_BASE, rect: Rect::new(24.0, 160.0, 340.0, 860.0), row_h: 66.0, text_size: 29 };
         let key = FeedKey::Section(section);
         let portrait = section == Section::Browse;
@@ -200,9 +230,21 @@ impl BrowseScreen {
         self.content_last.set(0);
     }
 
-    fn section_index(&self) -> usize {
-        let items = nav_items();
-        items.iter().position(|i| matches!(i, NavItem::Section(s) if *s == self.section)).unwrap_or(2)
+    fn section_index(&self, cx: &Cx<'_, TwHost>) -> usize {
+        let items = nav_items(cx);
+        items
+            .iter()
+            .position(|i| matches!(i, NavItem::Section(s) if *s == self.section))
+            .unwrap_or_else(|| items.iter().position(|i| matches!(i, NavItem::Section(_))).unwrap_or(0))
+    }
+
+    fn ensure_section(&mut self, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>) {
+        if !cx.views.store.settings.section_enabled(self.section) {
+            let first = first_enabled_section(cx);
+            if first != self.section {
+                self.switch(first, cx, fx, false);
+            }
+        }
     }
 
     fn switch(&mut self, section: Section, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>, reload: bool) {
@@ -227,6 +269,14 @@ impl BrowseScreen {
     fn activate_nav(&mut self, item: &NavItem, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>) {
         let now = cx.views.now_ms;
         match item {
+            NavItem::NowPlaying => {
+                let arg = cx.views.player.target.clone();
+                self.nav_open.set(false);
+                self.nav_settle.set(None);
+                if let Some(a) = arg {
+                    fx.push(Fx::Nav(NavOp::Push(Arg::Player(a))));
+                }
+            }
             NavItem::Section(s) => {
                 self.switch(*s, cx, fx, true);
                 self.nav_settle.set(None);
@@ -254,9 +304,8 @@ impl BrowseScreen {
         self.nav_open.set(true);
         self.nav_settle.set(None);
         self.nav_close_at.set(None);
-        self.focus_req.set(Some(NAV_BASE + self.section_index() as u32));
+        self.focus_req.set(Some(NAV_BASE + self.section_index(cx) as u32));
         crate::ui::animating();
-        let _ = cx;
     }
 
     fn close_sidebar(&self, cx: &Cx<'_, TwHost>) {
@@ -282,7 +331,7 @@ impl BrowseScreen {
         if let Some((elem, due)) = self.nav_settle.get() {
             if (now.wrapping_sub(due) as i32) >= 0 {
                 self.nav_settle.set(None);
-                let items = nav_items();
+                let items = nav_items(cx);
                 if let Some(i) = self.nav.index(elem, items.len()) {
                     let on = cx.focus.current.is_some_and(|k| k.entry == self.entry && k.elem == elem);
                     if on && self.nav_open.get() {
@@ -307,7 +356,7 @@ impl BrowseScreen {
 impl Machine<TwHost> for BrowseScreen {
     type Ev = ScreenEvent<TwHost>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>) -> Handled {
-        let items = nav_items();
+        let items = nav_items(cx);
         if let Some(a) = super::common::press_commit_as_activate(ev, cx, |e| e >= NAV_BASE) {
             return self.step(&a, cx, fx);
         }
@@ -321,6 +370,7 @@ impl Machine<TwHost> for BrowseScreen {
             }
             ScreenEvent::Cover => Handled::Yes,
             ScreenEvent::Uncover => {
+                self.ensure_section(cx, fx);
                 if self.cols != ui::card_cols() || self.portrait != (self.section == Section::Browse) {
                     self.cols = ui::card_cols();
                     self.relayout();
@@ -346,6 +396,7 @@ impl Machine<TwHost> for BrowseScreen {
                 Handled::Yes
             }
             ScreenEvent::Tick(_) => {
+                self.ensure_section(cx, fx);
                 self.step_settle(cx, fx);
                 Handled::Yes
             }
@@ -468,7 +519,7 @@ impl Machine<TwHost> for BrowseScreen {
 
 impl Focusable<TwHost> for BrowseScreen {
     fn groups(&self, cx: &Cx<'_, TwHost>, out: &mut Vec<GroupSpec>) {
-        let items = nav_items();
+        let items = nav_items(cx);
         let mut nav = self.nav.spec(items.len());
         nav.reachable = AxisMask::HORIZONTAL;
         nav.edge = [EdgeRule::Stop; 4];
@@ -490,7 +541,7 @@ impl Focusable<TwHost> for BrowseScreen {
         Some(G_GRID)
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, TwHost>) -> Step<u32> {
-        let items = nav_items();
+        let items = nav_items(cx);
         let has_cards = !self.src(cx).cards.is_empty();
         if key.elem >= NAV_BASE {
             if !self.nav_open.get() {
@@ -525,7 +576,7 @@ impl Focusable<TwHost> for BrowseScreen {
                 if cx.views.store.settings.left_opens_sidebar {
                     self.nav_open.set(true);
                     self.nav_close_at.set(None);
-                    Step::Move(self.nav.key(self.section_index()))
+                    Step::Move(self.nav.key(self.section_index(cx)))
                 } else {
                     Step::Edge
                 }
@@ -535,7 +586,7 @@ impl Focusable<TwHost> for BrowseScreen {
     }
     fn place(&self, key: &u32, cx: &Cx<'_, TwHost>, at: At) -> Option<Placed> {
         if *key >= NAV_BASE {
-            let n = nav_items().len();
+            let n = nav_items(cx).len();
             return self.nav.place(*key, n, self.nav.focused(cx, n));
         }
         if self.rows_mode(cx) {
@@ -549,7 +600,7 @@ impl Focusable<TwHost> for BrowseScreen {
             None => want,
         };
         let src = self.src(cx);
-        let items = nav_items();
+        let items = nav_items(cx);
         if want.elem >= NAV_BASE {
             if self.nav_open.get() {
                 if self.nav.index(want.elem, items.len()).is_some() {
@@ -570,7 +621,7 @@ impl Focusable<TwHost> for BrowseScreen {
         }
         match src.cards.first() {
             Some(c) => FocusKey { entry: self.entry, elem: c.elem },
-            None => self.nav.key(self.section_index()),
+            None => self.nav.key(self.section_index(cx)),
         }
     }
     fn seat(&self, g: GroupId, from: Placed, cx: &Cx<'_, TwHost>) -> FocusKey<u32> {
@@ -585,7 +636,7 @@ impl Focusable<TwHost> for BrowseScreen {
         }
         match src.cards.first() {
             Some(c) if g == G_GRID => FocusKey { entry: self.entry, elem: c.elem },
-            _ => self.nav.key(self.section_index()),
+            _ => self.nav.key(self.section_index(cx)),
         }
     }
 }
@@ -653,10 +704,11 @@ impl Screen<TwHost> for BrowseScreen {
             let bg = if bg == (0.0, 0.0, 0.0) { (0.07, 0.07, 0.085) } else { bg };
             ui::fill(p2, Rect::new(0.0, 0.0, NAV_W, 1080.0), 0.0, [bg.0 * 1.25, bg.1 * 1.25, bg.2 * 1.25, 1.0]);
             common::logo(p2, 48.0, 52.0);
-            let items = nav_items();
+            let items = nav_items(cx);
             let rows: Vec<Row> = items
                 .iter()
                 .map(|i| match i {
+                    NavItem::NowPlaying => Row::new(crate::i18n::tr("Now playing")).icon(ui::icon::Kind::Play),
                     NavItem::Section(s) => Row::new(s.title()).active(*s == self.section).icon(icon_of(*s)),
                     NavItem::Search => Row::new("Search").icon(ui::icon::Kind::Search),
                     NavItem::Settings => Row::new("Settings").icon(ui::icon::Kind::Gear),

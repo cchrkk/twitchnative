@@ -1,4 +1,6 @@
 pub mod browse;
+pub mod chatinput;
+pub mod chatoptions;
 pub mod common;
 pub mod feed;
 pub mod menu;

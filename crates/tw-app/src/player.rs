@@ -41,6 +41,32 @@ pub fn chat_width(size: u8) -> f32 {
     }
 }
 
+/// The chat panel rectangle `[x, y, w, h]` on the 1920x1080 canvas: the chosen side, top or bottom
+/// and height (the default full height fills the whole column). Overlay and beside layouts use
+/// the same panel box; in beside layout the picture shrinks to the remaining column.
+pub fn chat_panel_rect(s: &crate::settings::Settings) -> [f32; 4] {
+    let w = chat_width(s.chat_size);
+    let h = (1080.0 * s.chat_panel_height()).round().clamp(360.0, 1080.0);
+    let x = if s.chat_right { 1920.0 - w } else { 0.0 };
+    let y = if s.chat_top { 0.0 } else { 1080.0 - h };
+    [x, y, w, h]
+}
+
+/// The chat panel background colour for the "Chat background" setting.
+pub fn chat_bg(s: &crate::settings::Settings) -> [f32; 3] {
+    match s.chat_bg.as_str() {
+        "black" => [0.0, 0.0, 0.0],
+        "accent" => {
+            let a = crate::ui::accent();
+            [a[0] * 0.30, a[1] * 0.30, a[2] * 0.30]
+        }
+        "blue" => [0.055, 0.10, 0.22],
+        "green" => [0.045, 0.17, 0.12],
+        "red" => [0.20, 0.05, 0.07],
+        _ => [0.045, 0.045, 0.062],
+    }
+}
+
 /// Where the video picture goes on the 1920x1080 canvas: full screen, or shrunk beside the chat
 /// when the chat is open in "beside the video" layout.
 pub fn video_rect(chat_open: bool, overlay: bool, chat_right: bool, chat_size: u8) -> [i32; 4] {

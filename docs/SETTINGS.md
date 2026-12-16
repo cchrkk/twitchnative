@@ -9,6 +9,7 @@ Settings opens from the sidebar (or the Account menu). Categories are on the lef
 | Quality ceiling | 1080p, 720p, 480p, 360p, 160p | 1080p | Highest variant used for live streams, past broadcasts and clips. **Auto** in the player's quality menu plays the master playlist; a fixed pick uses the best variant at or below that height. |
 | Ads skipped notice | On / Off | On | Shows "Ad break skipped" when the live proxy drops a stitched commercial break. |
 | Resume past broadcasts | On / Off | On | Past broadcasts continue from the last saved position (kept in Watch History); the position is stored every 5 s while playing and when leaving the player. |
+| Picture-in-picture while browsing | On / Off | On | BACK from the player keeps the video and audio playing in a small 16:9 window at the bottom-right while you browse pages and menus. Its pause/play, expand and close buttons take pointer clicks; **Now playing** in the sidebar reopens the player from the remote. Starting another stream replaces it. |
 
 ## Interface
 
@@ -21,21 +22,38 @@ Settings opens from the sidebar (or the Account menu). Categories are on the lef
 | OLED black background | On / Off | Off | True black page ground instead of dark slate. |
 | Clock on pages | On / Off | Off | Time and date in the top-right corner of list pages. |
 | Open sidebar from the left edge | On / Off | On | Left on the leftmost card opens the sidebar; when off only BACK opens it. |
-| Start page | Home, Following, Favorites, History, Browse | Home | Section shown at launch. |
+| Start page | Home, Following, Favorites, History, Browse | Home | Section shown at launch. If that section is hidden in Sidebar settings, the first visible one is used. |
 | Only live favorites | On / Off | Off | Favorites shows only the channels live now (hides the "All favorites" row). |
+
+## Sidebar
+
+One toggle per sidebar entry: **Account**, **Search**, **Home**, **Following**, **Favorites**, **History**, **Browse**, **Settings** (all On by default). Hidden entries are skipped by the sidebar and its focus navigation. At least one content section (Home / Following / Favorites / History / Browse) always stays enabled; a hidden current section falls back to the first enabled one.
 
 ## Live chat
 
+The Live chat page keeps its options in a compact column on the left and a **live preview** on the right; the preview redraws on every change (layout, side, vertical anchor, size, height, background, opacity, timestamps, badges, emotes) with sample messages and badges/emotes.
+
 | Option | Values | Default | Notes |
 |---|---|---|---|
-| Show chat by default | On / Off | On | Open the chat panel when a live stream or past broadcast starts. Clips have no chat. |
-| Chat layout | Over the video, Beside the video | Over the video | *Over* draws a semi-transparent panel over the picture's side; *Beside* shrinks the video plane to 16:9 and gives the chat an opaque column. |
-| Chat position | Right, Left | Right | Side of the screen (or video) the chat occupies. |
-| Chat size | Small, Medium, Large | Medium | Chat panel width: 360, 450 or 560 px. |
-| Chat background opacity | 100 %, 85 %, 70 %, 55 %, 40 % | 70 % | Background opacity when the chat overlays the video; irrelevant in *Beside* layout (opaque). |
-| Timestamps in chat | On / Off | Off | Local HH:MM before each message (live: send time; VOD: replay timestamp). |
-| Badges in chat | On / Off | On | Twitch badges (moderator, subscriber, Prime, ...) before names. |
-| Emotes in chat | On / Off | On | Twitch, BTTV, FFZ and 7TV emote pictures; Off shows emote names as text. |
+| Show chat by default | On / Off | On | Open the chat when a live stream or past broadcast starts. Clips have no chat. |
+| Chat layout | Over the video, Beside the video, Single line at the bottom | Over the video | *Over*: semi-transparent panel over the picture's side. *Beside*: the picture shrinks to 16:9 beside an opaque panel. *Single line at the bottom*: a one-line ticker across the bottom of the picture that scrolls from right to left; new messages join from the right edge. |
+| Chat position | Right, Left | Right | Side of the screen (or video) the chat panel occupies. Panel layouts only. |
+| Chat vertical position | Bottom, Top | Bottom | Vertical anchor of the chat panel. Panel layouts only. |
+| Chat size | Small, Medium, Large | Medium | Panel width and text/emote size (360, 450 or 560 px wide; 21 / 25 / 29 px text). For the ticker: text/emote size and strip height. |
+| Chat panel height | Full, 75 %, 55 %, 40 % | Full | Height of the chat panel (percentage of 1080). Panel layouts only; the ticker is always a single-line strip at the bottom. |
+| Chat background | Dark, Black, Accent, Blue, Green, Red | Dark | Background colour of the chat panel or ticker strip. *Accent* follows the Interface accent colour. |
+| Chat background opacity | 100 %, 85 %, 70 %, 55 %, 40 % | 75 % | Opacity while the chat overlays the video (panel or ticker); the *Beside* layout panel is opaque. |
+| Timestamps in chat | On / Off | Off | Local HH:MM before each message (ticker too). |
+| Badges in chat | On / Off | On | Twitch badges (moderator, subscriber, Prime, ...) before names (ticker too). |
+| Emotes in chat | On / Off | On | Twitch, BTTV, FFZ and 7TV emote pictures; Off shows emote names as text (ticker too). |
+
+### Changing chat settings while watching
+
+Player options › **Chat settings** opens the same options (except "Show chat by default") as a panel on the opposite side of the chat, without stopping playback. **OK** changes or cycles the focused row, **Left / Right** cycles it the other way / changes it too, **Up / Down** moves between rows, **BACK** closes the panel. Every change applies immediately to the real chat, background picture (including shrinking the video plane for *Beside*) and ticker. Rows that do not apply to the ticker layout (Chat position, Chat vertical position, Chat panel height) are dimmed while *Single line at the bottom* is selected. Opening it with the chat hidden turns the chat on.
+
+### Writing in chat
+
+When signed in on a live stream, the HUD shows a **Write** pill and the chat input bar (or the ticker strip) is clickable. Either opens the on-screen keyboard composer (`ChatInputScreen`): letters, digits, punctuation, Shift/ABC, Space, Del, Clear, Cancel and Send. Send/Enter posts through the signed-in IRC connection and shows the message locally; failed sends restore the draft and show "Couldn't send the message". Guests see "Sign in to write in chat"; past-broadcast chat replays are read-only.
 
 ## Account & about
 
@@ -48,6 +66,9 @@ Settings opens from the sidebar (or the Account menu). Categories are on the lef
 |---|---|---|
 | Quality | Auto, or any offered variant | For live: rebuilds the proxy session with the chosen height (Auto = the setting's ceiling). For VODs/clips: restarts the same position at the chosen variant. |
 | Chat | On / Off | Same as the HUD's Chat button. |
+| Chat settings | panel | Opens the in-player chat customization panel (see above). |
+| Write in chat… | composer | When live, chat open and signed in; opens the on-screen keyboard. |
 | Sleep timer | No timer, 30, 60, 90 min (cycles) | Pauses playback when it runs out. |
 | Reload | action | Restarts the live session or rescans a VOD/clip from its stored address (re-resolves after an error). |
+| Picture-in-picture while browsing | On / Off | Toggle for minimizing on BACK (also in Settings › Playback). |
 | Category | info | The live channel's game/category, when live. |

@@ -33,8 +33,8 @@ fn connect_ws() -> anyhow::Result<WebSocket<MaybeTlsStream<TcpStream>>> {
     tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
     let (mut ws, _) = tungstenite::client_tls(SERVER, tcp).map_err(|e| anyhow::anyhow!("ws handshake: {e}"))?;
     match ws.get_mut() {
-        MaybeTlsStream::Rustls(s) => s.get_mut().set_read_timeout(Some(Duration::from_secs(1)))?,
-        MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(Duration::from_secs(1)))?,
+        MaybeTlsStream::Rustls(s) => s.get_mut().set_read_timeout(Some(Duration::from_millis(250)))?,
+        MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(Duration::from_millis(250)))?,
         _ => {}
     }
     Ok(ws)

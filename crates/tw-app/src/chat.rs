@@ -12,6 +12,10 @@ pub enum Inbound {
     Entry(ChatEntry),
     Clear(String),
     Reset,
+    /// A live message the viewer sent was posted to Twitch (shown locally).
+    Sent(String),
+    /// A message could not be posted (not connected as the viewer, socket error).
+    SendFailed(String),
 }
 
 /// A running chat session; dropped/stopped by the app when the player closes or chat is hidden.
@@ -19,6 +23,7 @@ pub struct ChatHandle {
     pub kind: ChatKind,
     stop: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<Inbound>>>,
+    outbox: Arc<Mutex<Vec<String>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,6 +40,20 @@ impl ChatHandle {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Queues a message for the live chat worker. `false` when this is not a live chat session.
+    pub fn send(&self, text: &str) -> bool {
+        if self.kind != ChatKind::Live {
+            return false;
+        }
+        match self.outbox.lock() {
+            Ok(mut q) => {
+                q.push(text.to_string());
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -136,7 +155,8 @@ fn now_unix_ms() -> u64 {
 pub fn start_live(login: &str, account: Option<(String, String)>, token: Option<String>) -> ChatHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let inbox = Arc::new(Mutex::new(Vec::new()));
-    let (s, i) = (stop.clone(), inbox.clone());
+    let outbox = Arc::new(Mutex::new(Vec::new()));
+    let (s, i, o) = (stop.clone(), inbox.clone(), outbox.clone());
     let login = login.to_lowercase();
     let spawned = plx_base::task::spawn("chat-live", move || {
         let tw = crate::work::client(token.as_deref());
@@ -146,6 +166,16 @@ pub fn start_live(login: &str, account: Option<(String, String)>, token: Option<
         push(&i, Inbound::Status("Connecting…"));
         let mut client = tw_core::chat::ChatClient::new(&login, account);
         while !s.load(Ordering::Relaxed) {
+            let pending: Vec<String> = std::mem::take(&mut *o.lock().unwrap_or_else(|e| e.into_inner()));
+            for text in pending {
+                match client.send(&text) {
+                    Ok(()) => push(&i, Inbound::Sent(text)),
+                    Err(e) => {
+                        crate::log(&format!("chat: send failed: {e:#}"));
+                        push(&i, Inbound::SendFailed(text));
+                    }
+                }
+            }
             for ev in client.poll(&third) {
                 use tw_core::chat::ClientEvent as CE;
                 match ev {
@@ -172,13 +202,14 @@ pub fn start_live(login: &str, account: Option<(String, String)>, token: Option<
     if spawned.is_none() {
         crate::log("chat: could not start the live chat worker");
     }
-    ChatHandle { kind: ChatKind::Live, stop, inbox }
+    ChatHandle { kind: ChatKind::Live, stop, inbox, outbox }
 }
 
 /// VOD chat replay, driven by the shared playback position (`crate::player::POSITION_MS`).
 pub fn start_vod(video_id: &str, login: &str, token: Option<String>) -> ChatHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let inbox = Arc::new(Mutex::new(Vec::new()));
+    let outbox = Arc::new(Mutex::new(Vec::new()));
     let (s, i) = (stop.clone(), inbox.clone());
     let (video_id, login) = (video_id.to_string(), login.to_string());
     let spawned = plx_base::task::spawn("chat-vod", move || {
@@ -221,7 +252,7 @@ pub fn start_vod(video_id: &str, login: &str, token: Option<String>) -> ChatHand
     if spawned.is_none() {
         crate::log("chat: could not start the VOD chat worker");
     }
-    ChatHandle { kind: ChatKind::Vod, stop, inbox }
+    ChatHandle { kind: ChatKind::Vod, stop, inbox, outbox }
 }
 
 #[cfg(test)]

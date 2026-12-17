@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- Live preview on the focused card now aligns with the card (uses the card painter's screen coordinates); preview badge reads "LIVE preview · no audio" / "Anteprima LIVE · senza audio" when muted.
+- Docked picture-in-picture: while PiP is active on pages and menus the whole UI scales into the free side area and the mini player keeps its reserved corner, so it no longer covers cards or settings.
+- Version 0.4.1.
+
 ## 0.4.0
 
 ### Player

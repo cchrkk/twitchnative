@@ -190,6 +190,11 @@ mod tv {
             self.phase != Phase::Idle
         }
 
+        /// Live preview: the pipeline is playing and its first picture is ready to be shown.
+        pub fn preview_ready(&self) -> bool {
+            matches!(self.phase, Phase::Playing)
+        }
+
         pub fn is_vod(&self) -> bool {
             self.vod.is_some()
         }

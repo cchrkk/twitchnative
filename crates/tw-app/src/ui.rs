@@ -147,6 +147,23 @@ pub fn pip_rect(corner: u8, size: u8) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// The UI rectangle (physical pixels) left free beside a docked mini player: the whole UI is
+/// scaled uniformly into it so nothing is covered by the stream while browsing.
+pub fn pip_ui_rect(corner: u8, size: u8) -> Option<(i32, i32, i32, i32)> {
+    let pip = pip_rect(corner, size);
+    let band = pip.w + 48.0;
+    let ui_w = 1920.0 - band;
+    if ui_w < 640.0 {
+        return None;
+    }
+    let scale = ui_w / 1920.0;
+    let ui_h = (1080.0 * scale).round();
+    let right = matches!(corner.min(3), 0 | 2);
+    let ui_x = if right { 0.0 } else { band };
+    let ui_y = ((1080.0 - ui_h) / 2.0).round();
+    Some((ui_x as i32, ui_y as i32, ui_w.round() as i32, ui_h as i32))
+}
+
 /// Set by shelf pages (browse / feed) while they show a page-scrolling Stack.
 pub static PAGE_SCROLLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -559,9 +576,19 @@ impl CardSource<TwHost> for CardsSrc<'_> {
     fn overlay(&self, p: Painter, i: usize, tile: &plx_ui::cards::Tile, m: &dyn plx_machine::machine::Measure) {
         let c = &self.cards[i];
         let r = tile.rect;
-        if tile.focused && c.live {
-            if let crate::store::Target::Live { login, .. } = &c.target {
-                crate::preview::note(login, r);
+        if tile.focused {
+            if c.live {
+                if let crate::store::Target::Live { login, .. } = &c.target {
+                    // `tile.rect` is in the parent painter's local space (vertical scroll / screen
+                    // transitions shift it): store the screen rect so the hole and video plane align
+                    // with the drawn card.
+                    let (screen_r, _, _) = p.to_screen(r);
+                    crate::preview::note(login, screen_r);
+                } else {
+                    crate::preview::clear();
+                }
+            } else {
+                crate::preview::clear();
             }
         }
         if matches!(c.target, crate::store::Target::Channel { .. }) {

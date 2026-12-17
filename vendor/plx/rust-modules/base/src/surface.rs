@@ -148,6 +148,25 @@ pub fn set_ui_scale(k: f32) {
     }
 }
 
+/// twitchnative local addition: renders the whole 1920x1080 logical canvas uniformly scaled
+/// into `(x, y, w, h)` physical pixels, leaving the rest of the drawable free (docked PiP).
+/// `set_ui_rect(None)` restores the normal fill/letterbox layout.
+pub fn set_ui_rect(rect: Option<(i32, i32, i32, i32)>) {
+    match rect {
+        Some((x, y, w, h)) => {
+            let s = (w as f32 / LOGICAL_W).min(h as f32 / LOGICAL_H).max(0.25);
+            let vw = (LOGICAL_W * s).round() as i32;
+            let vh = (LOGICAL_H * s).round() as i32;
+            SCALE_BITS.store(s.to_bits(), Ordering::Relaxed);
+            VW.store(vw, Ordering::Relaxed);
+            VH.store(vh, Ordering::Relaxed);
+            VX.store(x + ((w - vw) / 2), Ordering::Relaxed);
+            VY.store(y + ((h - vh) / 2), Ordering::Relaxed);
+        }
+        None => recompute(),
+    }
+}
+
 fn recompute() {
     let (dw, dh) = drawable();
     let s = (dw as f32 / LOGICAL_W).min(dh as f32 / LOGICAL_H) * f32::from_bits(UI_SCALE_BITS.load(Ordering::Relaxed));

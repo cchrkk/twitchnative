@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1
+
+- Live preview on the focused card now aligns with the card (uses the card painter's screen coordinates); preview badge reads "LIVE preview · no audio" / "Anteprima LIVE · senza audio" when muted.
+- Switching the focused card stops the previous preview immediately; while the new channel loads, the card keeps its snapshot thumbnail instead of showing a black box or the old channel's frame; previews stop at once when focus leaves live cards.
+- Docked picture-in-picture: while PiP is active on pages and menus the whole UI scales into the free side area and the mini player keeps its reserved corner, so it no longer covers cards or settings.
+- Version 0.4.1.
+
 ## 0.4.0
 
 ### Player

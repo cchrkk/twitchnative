@@ -312,7 +312,7 @@ fn preview_draw(rig: &mut AppRig) {
     ] {
         ui::fill(p, q, 0.0, acc);
     }
-    let label = if rig.preview_audio_on() { crate::i18n::tr("LIVE preview · audio") } else { crate::i18n::tr("LIVE preview · muted") };
+    let label = if rig.preview_audio_on() { crate::i18n::tr("LIVE preview · audio") } else { crate::i18n::tr("LIVE preview · no audio") };
     let w = ui::text_width(rig.measure(), label, 18, true) + 24.0;
     let badge = plx_ui::Rect::new(r.x + 10.0, r.y + 10.0, w.min(r.w - 20.0), 30.0);
     ui::fill(p, badge, 8.0, [0.0, 0.0, 0.0, 0.72]);
@@ -576,9 +576,18 @@ fn main() {
                 plx_gfx::text::begin_frame();
                 plx_ui::card_motion::begin_frame(now);
                 plx_gfx::gfx::straighten::frame_begin();
+                let top_name = d.top_screen().map(|s| s.name());
+                let pip_mode = top_name != Some("player") && top_name != Some("chatinput") && rig.pip_active();
+                // Docked mini player: scale the whole UI into the space beside the PiP video so
+                // the stream does not cover pages or menus.
+                if pip_mode {
+                    let s = &rig.store.settings;
+                    plx_base::surface::set_ui_rect(ui::pip_ui_rect(s.pip_corner, s.pip_size));
+                } else {
+                    plx_base::surface::set_ui_rect(None);
+                }
                 let (x, y, w, h) = plx_base::surface::viewport();
                 sdl::glViewport(x, y, w, h);
-                let top_name = d.top_screen().map(|s| s.name());
                 let video = top_name == Some("player") || d.top_screen().map(|s| s.render()) == Some(plx_ui::screen::RenderStrategy::VideoPlane);
                 if video {
                     plx_gfx::gfx::frame_clear_through();
@@ -596,6 +605,12 @@ fn main() {
                 plx_ui::guard(|| {
                     d.draw(&mut rig, true);
                 });
+                if pip_mode {
+                    // The PiP window and its frame live in full-screen coordinates.
+                    plx_base::surface::set_ui_rect(None);
+                    let (x, y, w, h) = plx_base::surface::viewport();
+                    sdl::glViewport(x, y, w, h);
+                }
                 pip_draw(&mut rig, top_name != Some("player") && top_name != Some("chatinput"));
                 if top_name != Some("player") && top_name != Some("chatinput") {
                     preview_draw(&mut rig);

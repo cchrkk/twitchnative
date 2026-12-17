@@ -58,6 +58,7 @@ Screenshots marked **TV** were captured from an LG OLED TV running the app; the 
 - **Gestures**: double-tap the picture to toggle play/pause; press and hold the pointer to send BACK (hide HUD / mini player / leave).
 - **Channel switching**: Left / Right on a live stream moves to the previous/next channel of the row it was opened from (toggle in Settings › Playback) with an on-screen card of the new channel.
 - **Save position for the VOD** (Player options on a live stream): remembers the live offset; when the matching past broadcast is opened later it resumes from that point.
+- **VOD / clip playback controls**: seek ±10 s with Left / Right when the HUD is hidden, ±30 s with the remote FF / RW keys, or click / drag the progress bar while the HUD is visible. **Playback speed** (0.5×, 0.75×, 1×, 1.25×, 1.5×, 2×) cycles from the HUD's **Speed** pill on past broadcasts/clips or Player options › Playback speed (`com.webos.media/setPlayRate`).
 - Sleep timer (30 / 60 / 90 min), reload, error and stream-ended overlays with OK to retry/replay. Live streams that stop or fail auto-reload up to 3 times (3 s apart) until playback resumes.
 - Shortcuts: OK shows the HUD, Left / Right seek ±10 s on VODs and move between controls on the HUD, Up / Down toggle the HUD, BACK hides the HUD or (PiP enabled) minimizes the player; BACK at the root exits.
 
@@ -91,9 +92,9 @@ Screenshots marked **TV** were captured from an LG OLED TV running the app; the 
 
 - Native webOS app: SDL2 + GLES2 UI plane, SDL exported window + `com.webos.media` for hardware-decoded HLS (H.264/HEVC/AV1, up to 4K on compatible TVs), Magic Remote pointer & wheel, screensaver kept away while a picture plays, colour-accented UI and an app icon. Backgrounding the app pauses the stream and resumes it on return.
 - **In-app updates** (like ytnative): Settings › About checks GitHub releases (automatic check daily at start) and, when Homebrew Channel is installed, downloads and installs the new IPK with its SHA-256 check.
-- Windows simulator (`cargo xtask sim`) with a fake playback clock, real Twitch data and scriptable remote keys/screenshots.
+- Windows simulator (`cargo xtask sim`) with real Twitch data, scriptable remote keys/screenshots and **real video**: the resolved VOD/clip or live stream (through the local proxy) is decoded by `ffmpeg` at 640×360 and drawn behind the same UI (player, PiP and hover previews). Video only, no audio.
 
-**Not in this version yet:** TV-native keyboard for the chat composer (it uses the in-app on-screen keyboard), sending messages in past-broadcast chat replays (read-only), live rewind into the broadcast recording, channel points claiming, stream requests, clips download, per-channel speed/quality, more UI languages than English and Italian. A live stream with a long Twitch preroll can sit on the "Starting stream… Skipping ads…" spinner until a clean segment path appears.
+**Not in this version yet:** TV-native keyboard for the chat composer (it uses the in-app on-screen keyboard), sending messages in past-broadcast chat replays (read-only), live rewind into the broadcast recording, channel points claiming, stream requests, clips download, more UI languages than English and Italian. A live stream with a long Twitch preroll can sit on the "Starting stream… Skipping ads…" spinner until a clean segment path appears.
 
 ## Install
 
@@ -149,7 +150,7 @@ cargo xtask sim-key ok down down right wait:500
 cargo xtask sim-shot home
 ```
 
-The simulator runs the same screens and real Twitch requests; playback is a fake clock (no video) and chat works for real.
+The simulator runs the same screens, real Twitch requests and real chat. When `ffmpeg` is on `PATH`, VODs, clips and live streams (through the simulator's local HLS proxy) decode into the window at 640×360 (upscaled, video only) so player, PiP, hover previews, seeking and playback speed can be tried on the desktop. It is also where the screenshots marked "simulator" come from.
 
 ### Project layout
 

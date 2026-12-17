@@ -106,6 +106,71 @@ pub enum PlayKind {
     Clip,
 }
 
+/// A string value for `key` in a raw launch-parameters JSON payload, without a
+/// full JSON parse (the payload is the system launch envelope around `parameters`).
+fn launch_str_param<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let at = raw.find(&pat)? + pat.len();
+    let rest = raw[at..].trim_start().strip_prefix(':')?.trim_start();
+    let inner = rest.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    Some(&inner[..end])
+}
+
+/// A numeric value for `key` (quoted or bare) in a raw launch-parameters payload.
+fn launch_num_param(raw: &str, key: &str) -> Option<String> {
+    if let Some(v) = launch_str_param(raw, key) {
+        return (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.to_string());
+    }
+    let pat = format!("\"{key}\"");
+    let at = raw.find(&pat)? + pat.len();
+    let rest = raw[at..].trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
+/// Deep link from launch parameters: `{"channel":"lirik"}` (or `stream`/`login`)
+/// opens that live channel, `{"vod":1199379108}` (or `vodId`) opens that VOD.
+pub fn launch_play_arg(raw: &str) -> Option<PlayArg> {
+    for key in ["channel", "stream", "login"] {
+        if let Some(login) = launch_str_param(raw, key) {
+            let login = login.trim().to_lowercase();
+            if !login.is_empty()
+                && login.len() <= 25
+                && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Some(PlayArg {
+                    kind: PlayKind::Live,
+                    id: login.clone(),
+                    channel: login.clone(),
+                    channel_name: login,
+                    title: String::new(),
+                    game: String::new(),
+                    avatar: String::new(),
+                    thumb: String::new(),
+                    duration_s: 0,
+                });
+            }
+        }
+    }
+    for key in ["vod", "vodId", "vod_id", "videoId"] {
+        if let Some(id) = launch_num_param(raw, key) {
+            return Some(PlayArg {
+                kind: PlayKind::Vod,
+                id,
+                channel: String::new(),
+                channel_name: String::new(),
+                title: String::new(),
+                game: String::new(),
+                avatar: String::new(),
+                thumb: String::new(),
+                duration_s: 0,
+            });
+        }
+    }
+    None
+}
+
 impl Card {
     pub fn play_arg(&self) -> Option<PlayArg> {
         match &self.target {
@@ -206,6 +271,33 @@ pub struct Favorite {
     pub avatar: String,
 }
 
+/// A live position saved for the past broadcast of that stream (the archive's resume point).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct LiveBookmark {
+    pub login: String,
+    #[serde(default)]
+    pub channel_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub game: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub thumb: String,
+    /// When the live broadcast started (unix ms), from Twitch's stream createdAt.
+    #[serde(default)]
+    pub stream_started_ms: u64,
+    /// Offset into the broadcast (unix now - stream started) to resume the VOD at.
+    #[serde(default)]
+    pub position_ms: u64,
+    /// The recording video id announced by Twitch while live, when known.
+    #[serde(default)]
+    pub archive_id: Option<String>,
+    #[serde(default)]
+    pub saved_at_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HistoryEntry {
     /// `live`, `vod` or `clip`.
@@ -256,6 +348,8 @@ pub enum ChatEntry {
         action: bool,
         /// System notice (sub, resub, raid, ...): drawn in a highlight colour.
         notice: bool,
+        /// Removed by a moderator (CLEARMSG / clear chat for a user): drawn grey when kept.
+        deleted: bool,
     },
     Info(String),
 }
@@ -281,6 +375,34 @@ pub struct ChatView {
     pub read_only: bool,
     /// Message being composed in the chat input bar / keyboard overlay.
     pub draft: String,
+    /// Chat paused from the player options: incoming messages are dropped (not
+    /// queued) until resumed, like S0undTV's pause chat.
+    pub paused: bool,
+}
+
+/// The raiding channel's login from a raid notice entry ("420 raiders from
+/// viewer10 have joined!"), if this entry is one.
+pub fn raid_target_login(entry: &ChatEntry) -> Option<String> {
+    let ChatEntry::Msg { notice, parts, .. } = entry else { return None };
+    if !notice {
+        return None;
+    }
+    let mut text = String::new();
+    for p in parts {
+        match p {
+            tw_core::chatmsg::Segment::Text(t) | tw_core::chatmsg::Segment::Highlight(t) | tw_core::chatmsg::Segment::Link(t) => text.push_str(t),
+            tw_core::chatmsg::Segment::Emote(e) => text.push_str(&e.name),
+        }
+    }
+    let from = text.find("raiders from ")? + "raiders from ".len();
+    let rest = &text[from..];
+    let end = rest.find(" have joined")?;
+    let login = rest[..end].trim().to_lowercase();
+    if !login.is_empty() && login.len() <= 25 && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some(login)
+    } else {
+        None
+    }
 }
 
 impl ChatView {
@@ -321,6 +443,8 @@ pub struct Store {
     pub suggestions_for: String,
     pub favorites: Vec<Favorite>,
     pub history: Vec<HistoryEntry>,
+    /// Live positions saved to resume their past broadcast later.
+    pub live_bookmarks: Vec<LiveBookmark>,
     /// Follow state learned from channel pages and Follow presses: login -> followed.
     pub follow_state: HashMap<String, bool>,
     /// The many-unfollowed toggle? (reserved)
@@ -348,6 +472,7 @@ impl Store {
             suggestions_for: String::new(),
             favorites: Vec::new(),
             history: Vec::new(),
+            live_bookmarks: Vec::new(),
             follow_state: HashMap::new(),
             toast: None,
             chat: ChatView::default(),
@@ -361,6 +486,7 @@ impl Store {
         s.favorites = crate::paths::read_json(FAVORITES_FILE).unwrap_or_default();
         s.history = crate::paths::read_json(HISTORY_FILE).unwrap_or_default();
         s.history.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        s.live_bookmarks = crate::paths::read_json("live-bookmarks.json").unwrap_or_default();
         s
     }
 
@@ -502,6 +628,26 @@ impl Store {
     pub fn save_favorites(&mut self) {
         self.favorites_rev = self.favorites_rev.wrapping_add(1);
         crate::paths::write_json(FAVORITES_FILE, &self.favorites);
+    }
+
+    pub fn save_live_bookmark(&mut self, b: LiveBookmark) {
+        self.live_bookmarks.retain(|x| !x.login.eq_ignore_ascii_case(&b.login));
+        self.live_bookmarks.insert(0, b);
+        self.live_bookmarks.truncate(40);
+        crate::paths::write_json("live-bookmarks.json", &self.live_bookmarks);
+    }
+
+    /// A bookmark matching the past broadcast just opened (same channel and recording id or
+    /// broadcast start within a few minutes). Removed once consumed.
+    pub fn take_live_bookmark(&mut self, login: &str, vod_id: &str, vod_started_ms: u64) -> Option<LiveBookmark> {
+        let i = self.live_bookmarks.iter().position(|b| {
+            b.login.eq_ignore_ascii_case(login)
+                && (b.archive_id.as_deref() == Some(vod_id)
+                    || (b.stream_started_ms > 0 && vod_started_ms > 0 && b.stream_started_ms.abs_diff(vod_started_ms) <= 15 * 60 * 1000))
+        })?;
+        let b = self.live_bookmarks.remove(i);
+        crate::paths::write_json("live-bookmarks.json", &self.live_bookmarks);
+        Some(b)
     }
 
     /// Notes what played/was watched locally; past broadcasts keep their position.
@@ -752,5 +898,53 @@ mod tests {
         assert_ne!(f.cards[0].elem, f.cards[1].elem);
         assert_eq!(f.cards[0].progress, Some(50));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_params_open_a_channel_or_vod() {
+        let live = launch_play_arg(r#"{"event":"launch","parameters":{"channel":"Lirik"}}"#).unwrap();
+        assert_eq!(live.kind, PlayKind::Live);
+        assert_eq!(live.channel, "lirik");
+
+        let vod = launch_play_arg(r#"{"parameters":{"vodId":1199379108}}"#).unwrap();
+        assert_eq!(vod.kind, PlayKind::Vod);
+        assert_eq!(vod.id, "1199379108");
+
+        let vod2 = launch_play_arg(r#"{"parameters":{"vod":"42"}}"#).unwrap();
+        assert_eq!(vod2.id, "42");
+
+        assert!(launch_play_arg(r#"{"event":"launch","parameters":{}}"#).is_none());
+        assert!(launch_play_arg(r#"{"parameters":{"channel":"not a login!"}}"#).is_none());
+        assert!(launch_play_arg("").is_none());
+    }
+
+    #[test]
+    fn raid_notice_gives_the_target_login() {
+        let raid = ChatEntry::Msg {
+            id: "1".into(),
+            login: "viewer10".into(),
+            name: "viewer10".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text("420 raiders from Viewer10 have joined!".into())],
+            ts_ms: 0,
+            action: false,
+            notice: true,deleted: false,
+        };
+        assert_eq!(raid_target_login(&raid).as_deref(), Some("viewer10"));
+
+        let plain = ChatEntry::Msg {
+            id: "1".into(),
+            login: "viewer10".into(),
+            name: "viewer10".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text("420 raiders from Viewer10 have joined!".into())],
+            ts_ms: 0,
+            action: false,
+            notice: false,deleted: false,
+        };
+        assert_eq!(raid_target_login(&plain), None, "only notices can be raids");
+        assert_eq!(raid_target_login(&ChatEntry::Info("x".into())), None);
     }
 }

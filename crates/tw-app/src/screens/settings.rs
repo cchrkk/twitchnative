@@ -28,11 +28,12 @@ const CHAT_X: f32 = 580.0;
 const CHAT_W: f32 = 580.0;
 const CHAT_PREVIEW: Rect = Rect::new(1190.0, 280.0, 690.0, 388.125);
 
-const CATS: [(SettingsPage, &str, ui::icon::Kind); 6] = [
+const CATS: [(SettingsPage, &str, ui::icon::Kind); 7] = [
     (SettingsPage::Playback, "Playback", ui::icon::Kind::Play),
     (SettingsPage::Interface, "Interface", ui::icon::Kind::Globe),
     (SettingsPage::Sidebar, "Sidebar", ui::icon::Kind::List),
     (SettingsPage::Chat, "Live chat", ui::icon::Kind::Chat),
+    (SettingsPage::Remote, "Remote keys", ui::icon::Kind::Gamepad),
     (SettingsPage::Account, "Account", ui::icon::Kind::User),
     (SettingsPage::About, "About", ui::icon::Kind::Info),
 ];
@@ -49,8 +50,18 @@ pub(crate) enum ChoiceKey {
     ChatOverlay,
     ChatSize,
     ChatHeight,
+    ChatWidthPct,
+    ChatHeightPct,
+    ChatFontSize,
+    ChatEmoteSize,
     ChatBg,
     ChatOpacity,
+    PipCorner,
+    PipSize,
+    ColorRed,
+    ColorGreen,
+    ColorYellow,
+    ColorBlue,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +78,17 @@ pub(crate) enum ToggleKey {
     ChatTimestamps,
     ChatBadges,
     ChatEmotes,
+    ChatDeletedGrey,
+    ChatHideModerated,
+    RaidFollow,
+    PreviewOnFocus,
+    PreviewAudio,
+    NotifyFollowed,
+    HomeFollowed,
+    HomeLive,
+    HomeCategories,
+    HomeContinue,
+    ChannelSwitch,
     Sidebar(SidebarSlot),
 }
 
@@ -76,12 +98,15 @@ pub(crate) enum ActionKey {
     SignOut,
     ClearSearches,
     ClearHistory,
+    CheckUpdate,
+    InstallUpdate,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum InfoKey {
     AccountName,
     Version,
+    Update,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +138,17 @@ pub(crate) fn toggle_get(s: &Settings, k: ToggleKey) -> bool {
         ToggleKey::ChatTimestamps => s.chat_timestamps,
         ToggleKey::ChatBadges => s.chat_badges,
         ToggleKey::ChatEmotes => s.chat_emotes,
+        ToggleKey::ChatDeletedGrey => s.chat_deleted_grey,
+        ToggleKey::ChatHideModerated => s.chat_hide_moderated,
+        ToggleKey::RaidFollow => s.raid_follow,
+        ToggleKey::PreviewOnFocus => s.preview_on_focus,
+        ToggleKey::PreviewAudio => s.preview_audio,
+        ToggleKey::NotifyFollowed => s.notify_followed,
+        ToggleKey::HomeFollowed => s.home_followed,
+        ToggleKey::HomeLive => s.home_live,
+        ToggleKey::HomeCategories => s.home_categories,
+        ToggleKey::HomeContinue => s.home_continue,
+        ToggleKey::ChannelSwitch => s.channel_switch,
         ToggleKey::Sidebar(slot) => slot.get(s),
     }
 }
@@ -131,6 +167,17 @@ pub(crate) fn toggle_set(s: &mut Settings, k: ToggleKey, v: bool) {
         ToggleKey::ChatTimestamps => s.chat_timestamps = v,
         ToggleKey::ChatBadges => s.chat_badges = v,
         ToggleKey::ChatEmotes => s.chat_emotes = v,
+        ToggleKey::ChatDeletedGrey => s.chat_deleted_grey = v,
+        ToggleKey::ChatHideModerated => s.chat_hide_moderated = v,
+        ToggleKey::RaidFollow => s.raid_follow = v,
+        ToggleKey::PreviewOnFocus => s.preview_on_focus = v,
+        ToggleKey::PreviewAudio => s.preview_audio = v,
+        ToggleKey::NotifyFollowed => s.notify_followed = v,
+        ToggleKey::HomeFollowed => s.home_followed = v,
+        ToggleKey::HomeLive => s.home_live = v,
+        ToggleKey::HomeCategories => s.home_categories = v,
+        ToggleKey::HomeContinue => s.home_continue = v,
+        ToggleKey::ChannelSwitch => s.channel_switch = v,
         ToggleKey::Sidebar(slot) => slot.set(s, v),
     }
 }
@@ -162,6 +209,10 @@ pub(crate) fn choice_value(s: &Settings, k: ChoiceKey) -> String {
             0 => crate::i18n::tr("Full").to_string(),
             n => format!("{} %", [100, 75, 55, 40][n as usize]),
         },
+        ChoiceKey::ChatWidthPct => format!("{} %", s.chat_width_pct),
+        ChoiceKey::ChatHeightPct => format!("{} %", s.chat_height_pct),
+        ChoiceKey::ChatFontSize => crate::i18n::tr(["Small", "Medium", "Large", "Extra large"][s.chat_font_size.min(3) as usize]).to_string(),
+        ChoiceKey::ChatEmoteSize => crate::i18n::tr(["Small", "Medium", "Large"][s.chat_emote_size.min(2) as usize]).to_string(),
         ChoiceKey::ChatBg => crate::i18n::tr(crate::settings::chat_bg_title(&s.chat_bg)).to_string(),
         ChoiceKey::ChatOpacity => format!("{}%", s.chat_opacity),
         ChoiceKey::ChatOverlay => {
@@ -171,6 +222,12 @@ pub(crate) fn choice_value(s: &Settings, k: ChoiceKey) -> String {
                 crate::i18n::tr(if s.chat_overlay { "Over the video" } else { "Beside the video" }).to_string()
             }
         }
+        ChoiceKey::PipCorner => crate::i18n::tr(["Bottom right", "Bottom left", "Top right", "Top left"][s.pip_corner.min(3) as usize]).to_string(),
+        ChoiceKey::PipSize => crate::i18n::tr(["Small", "Medium", "Large"][s.pip_size.min(2) as usize]).to_string(),
+        ChoiceKey::ColorRed => crate::settings::remote_action_title(&s.color_red).to_string(),
+        ChoiceKey::ColorGreen => crate::settings::remote_action_title(&s.color_green).to_string(),
+        ChoiceKey::ColorYellow => crate::settings::remote_action_title(&s.color_yellow).to_string(),
+        ChoiceKey::ColorBlue => crate::settings::remote_action_title(&s.color_blue).to_string(),
     }
 }
 
@@ -185,45 +242,64 @@ fn accent_title(name: &str) -> &'static str {
     }
 }
 
-pub(crate) fn choice_cycle(s: &mut Settings, k: ChoiceKey) {
+/// Changes a choice by `dir` (+1 forward, -1 backward). Size sliders move one point at a time.
+pub(crate) fn choice_step(s: &mut Settings, k: ChoiceKey, dir: i32) {
+    let d = if dir >= 0 { 1 } else { -1 };
     match k {
-        ChoiceKey::QualityCap => s.quality_cap = cycle(&QUALITY_CAPS, s.quality_cap, 1),
+        ChoiceKey::QualityCap => s.quality_cap = cycle(&QUALITY_CAPS, s.quality_cap, d),
         ChoiceKey::Language => {
             let codes: Vec<&str> = crate::i18n::LANGUAGES.iter().map(|(c, _)| *c).collect();
             let cur = s.language.as_str();
-            let next = cycle(&codes, cur, 1);
+            let next = cycle(&codes, cur, d);
             s.language = next.to_string();
         }
         ChoiceKey::Accent => {
-            let cur = ACCENTS.iter().position(|a| *a == s.accent).unwrap_or(0);
-            s.accent = ACCENTS[(cur + 1) % ACCENTS.len()].to_string();
+            let cur = ACCENTS.iter().position(|a| *a == s.accent).unwrap_or(0) as i32;
+            let i = (cur + d).rem_euclid(ACCENTS.len() as i32) as usize;
+            s.accent = ACCENTS[i].to_string();
         }
-        ChoiceKey::CardColumns => s.card_columns = cycle(&COLUMNS, s.card_columns, 1),
+        ChoiceKey::CardColumns => s.card_columns = cycle(&COLUMNS, s.card_columns, d),
         ChoiceKey::StartPage => {
-            let i = START_PAGES.iter().position(|p| *p == s.start_page).unwrap_or(0);
-            s.start_page = START_PAGES[(i + 1) % START_PAGES.len()].to_string();
+            let i = START_PAGES.iter().position(|p| *p == s.start_page).unwrap_or(0) as i32;
+            s.start_page = START_PAGES[((i + d).rem_euclid(START_PAGES.len() as i32)) as usize].to_string();
         }
         ChoiceKey::ChatRight => s.chat_right = !s.chat_right,
         ChoiceKey::ChatTop => s.chat_top = !s.chat_top,
-        ChoiceKey::ChatSize => s.chat_size = (s.chat_size + 1) % 3,
-        ChoiceKey::ChatHeight => s.chat_height = (s.chat_height + 1) % 4,
+        ChoiceKey::ChatSize => s.chat_size = ((s.chat_size as i32 + d).rem_euclid(3)) as u8,
+        ChoiceKey::ChatHeight => s.chat_height = ((s.chat_height as i32 + d).rem_euclid(4)) as u8,
+        ChoiceKey::ChatWidthPct => {
+            let next = s.chat_width_pct as i32 + d;
+            s.chat_width_pct = next.clamp(15, 50) as u8;
+        }
+        ChoiceKey::ChatHeightPct => {
+            let next = s.chat_height_pct as i32 + d * 2;
+            s.chat_height_pct = next.clamp(35, 100) as u8;
+        }
+        ChoiceKey::ChatFontSize => s.chat_font_size = ((s.chat_font_size as i32 + d).rem_euclid(4)) as u8,
+        ChoiceKey::ChatEmoteSize => s.chat_emote_size = ((s.chat_emote_size as i32 + d).rem_euclid(3)) as u8,
         ChoiceKey::ChatBg => {
-            let cur = CHAT_BACKGROUNDS.iter().position(|b| *b == s.chat_bg).unwrap_or(0);
-            s.chat_bg = CHAT_BACKGROUNDS[(cur + 1) % CHAT_BACKGROUNDS.len()].to_string();
+            let cur = CHAT_BACKGROUNDS.iter().position(|b| *b == s.chat_bg).unwrap_or(0) as i32;
+            s.chat_bg = CHAT_BACKGROUNDS[((cur + d).rem_euclid(CHAT_BACKGROUNDS.len() as i32)) as usize].to_string();
         }
-        ChoiceKey::ChatOpacity => s.chat_opacity = cycle(&OPACITIES, s.chat_opacity, 1),
+        ChoiceKey::ChatOpacity => s.chat_opacity = cycle(&OPACITIES, s.chat_opacity, d),
         ChoiceKey::ChatOverlay => {
-            if s.chat_ticker {
-                s.chat_ticker = false;
-                s.chat_overlay = true;
-            } else if s.chat_overlay {
-                s.chat_overlay = false;
-            } else {
-                s.chat_overlay = true;
-                s.chat_ticker = true;
-            }
+            // 0 over -> 1 beside -> 2 ticker, and backwards.
+            let cur = if s.chat_ticker { 2 } else if s.chat_overlay { 0 } else { 1 };
+            let nxt = (cur + d).rem_euclid(3);
+            s.chat_overlay = nxt != 1;
+            s.chat_ticker = nxt == 2;
         }
+        ChoiceKey::PipCorner => s.pip_corner = ((s.pip_corner as i32 + d).rem_euclid(4)) as u8,
+        ChoiceKey::PipSize => s.pip_size = ((s.pip_size as i32 + d).rem_euclid(3)) as u8,
+        ChoiceKey::ColorRed => s.color_red = cycle(&crate::settings::REMOTE_ACTIONS, s.color_red.as_str(), d).to_string(),
+        ChoiceKey::ColorGreen => s.color_green = cycle(&crate::settings::REMOTE_ACTIONS, s.color_green.as_str(), d).to_string(),
+        ChoiceKey::ColorYellow => s.color_yellow = cycle(&crate::settings::REMOTE_ACTIONS, s.color_yellow.as_str(), d).to_string(),
+        ChoiceKey::ColorBlue => s.color_blue = cycle(&crate::settings::REMOTE_ACTIONS, s.color_blue.as_str(), d).to_string(),
     }
+}
+
+pub(crate) fn choice_cycle(s: &mut Settings, k: ChoiceKey) {
+    choice_step(s, k, 1);
 }
 
 pub(crate) fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
@@ -236,6 +312,12 @@ pub(crate) fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
             Opt::Toggle("Ads skipped notice", T::AdsNotice),
             Opt::Toggle("Resume past broadcasts", T::ResumeVods),
             Opt::Toggle("Picture-in-picture while browsing", T::Pip),
+            Opt::Choice("Picture-in-picture corner", C::PipCorner),
+            Opt::Choice("Picture-in-picture size", C::PipSize),
+            Opt::Toggle("Autoplay previews", T::PreviewOnFocus),
+            Opt::Toggle("Preview audio", T::PreviewAudio),
+            Opt::Toggle("Followed live notifications", T::NotifyFollowed),
+            Opt::Toggle("Switch channel with Left / Right", T::ChannelSwitch),
         ],
         SettingsPage::Interface => vec![
             Opt::Choice("Language", C::Language),
@@ -247,6 +329,16 @@ pub(crate) fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
             Opt::Toggle("Open sidebar from the left edge", T::LeftSidebar),
             Opt::Choice("Start page", C::StartPage),
             Opt::Toggle("Only live favorites", T::FavoritesOnlyLive),
+            Opt::Toggle("Home: followed live", T::HomeFollowed),
+            Opt::Toggle("Home: live channels", T::HomeLive),
+            Opt::Toggle("Home: top categories", T::HomeCategories),
+            Opt::Toggle("Home: continue watching", T::HomeContinue),
+        ],
+        SettingsPage::Remote => vec![
+            Opt::Choice("Red button", C::ColorRed),
+            Opt::Choice("Green button", C::ColorGreen),
+            Opt::Choice("Yellow button", C::ColorYellow),
+            Opt::Choice("Blue button", C::ColorBlue),
         ],
         SettingsPage::Sidebar => SIDEBAR_SLOTS
             .iter()
@@ -257,13 +349,18 @@ pub(crate) fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
             Opt::Choice("Chat layout", C::ChatOverlay),
             Opt::Choice("Chat position", C::ChatRight),
             Opt::Choice("Chat vertical position", C::ChatTop),
-            Opt::Choice("Chat size", C::ChatSize),
-            Opt::Choice("Chat panel height", C::ChatHeight),
+            Opt::Choice("Chat width", C::ChatWidthPct),
+            Opt::Choice("Chat panel height", C::ChatHeightPct),
+            Opt::Choice("Chat font size", C::ChatFontSize),
+            Opt::Choice("Emote size", C::ChatEmoteSize),
             Opt::Choice("Chat background", C::ChatBg),
             Opt::Choice("Chat background opacity", C::ChatOpacity),
             Opt::Toggle("Timestamps in chat", T::ChatTimestamps),
             Opt::Toggle("Badges in chat", T::ChatBadges),
             Opt::Toggle("Emotes in chat", T::ChatEmotes),
+            Opt::Toggle("Grey deleted messages", T::ChatDeletedGrey),
+            Opt::Toggle("Hide moderator messages", T::ChatHideModerated),
+            Opt::Toggle("Follow raids", T::RaidFollow),
         ],
         SettingsPage::Account => {
             if cx.views.store.signed_in {
@@ -273,12 +370,17 @@ pub(crate) fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
             }
         }
         SettingsPage::About => {
-            let _ = I::Version;
-            vec![
+            let mut v = vec![
                 Opt::Info("Version", I::Version),
-                Opt::Action("Clear search history", ActionKey::ClearSearches),
-                Opt::Action("Clear watch history", ActionKey::ClearHistory),
-            ]
+                Opt::Info("Update", I::Update),
+                Opt::Action("Check for updates", ActionKey::CheckUpdate),
+            ];
+            if crate::update::found() {
+                v.push(Opt::Action("Install the update (closes the app)", ActionKey::InstallUpdate));
+            }
+            v.push(Opt::Action("Clear search history", ActionKey::ClearSearches));
+            v.push(Opt::Action("Clear watch history", ActionKey::ClearHistory));
+            v
         }
     }
 }
@@ -314,16 +416,17 @@ impl SettingsScreen {
         CATS.iter().position(|c| c.0 == self.page).unwrap_or(0)
     }
 
-    fn right_geom(page: SettingsPage) -> (f32, f32, f32, f32) {
+    fn right_geom(page: SettingsPage, n: usize) -> (f32, f32, f32, f32) {
+        let row_h = if n > 12 { ((1000.0 - RIGHT_TOP) / n as f32).clamp(38.0, RIGHT_ROW_H) } else { RIGHT_ROW_H };
         if page == SettingsPage::Chat {
-            (CHAT_X, RIGHT_TOP, CHAT_W, RIGHT_ROW_H)
+            (CHAT_X, RIGHT_TOP, CHAT_W, row_h)
         } else {
-            (RIGHT_X, RIGHT_TOP, RIGHT_W, RIGHT_ROW_H)
+            (RIGHT_X, RIGHT_TOP, RIGHT_W, row_h)
         }
     }
 
-    fn right_rect(page: SettingsPage, i: usize) -> Rect {
-        let (x, top, w, row_h) = Self::right_geom(page);
+    fn right_rect(page: SettingsPage, i: usize, n: usize) -> Rect {
+        let (x, top, w, row_h) = Self::right_geom(page, n);
         Rect::new(x, top + i as f32 * row_h, w, row_h - 6.0)
     }
 
@@ -354,6 +457,8 @@ impl SettingsScreen {
                     fx.push(Fx::App(AppFx::Toast(crate::i18n::tr("Search history cleared").to_string())));
                 }
                 ActionKey::ClearHistory => fx.push(Fx::Nav(NavOp::Present(Arg::Menu(MenuKind::ConfirmClearHistory)))),
+                ActionKey::CheckUpdate => crate::update::check_now(),
+                ActionKey::InstallUpdate => crate::update::install(),
             },
             Opt::Info(..) => {}
         }
@@ -583,7 +688,7 @@ fn preview_ticker_line(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure
 /// is visible at once.
 fn draw_chat_preview(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, s: &Settings, canvas: Rect) {
     ui::text(p, "Live preview", canvas.x, canvas.y - 44.0, 28, ui::WHITE, ui::ALIGN_LEFT, true);
-    let size_label = crate::i18n::tr(["Small", "Medium", "Large"][s.chat_size.min(2) as usize]);
+    let size_label = crate::i18n::tr(["Small", "Medium", "Large", "Extra large"][s.chat_font_size.min(3) as usize]);
     let summary = if s.chat_ticker {
         let layout = crate::i18n::tr("Single line at the bottom");
         format!("{layout}  \u{00B7}  {size_label}")
@@ -602,7 +707,7 @@ fn draw_chat_preview(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, 
         let a = (s.chat_opacity as f32 / 100.0 * 0.85).clamp(0.20, 0.94);
         ui::fill(p, bar, 0.0, [bg[0], bg[1], bg[2], a]);
         ui::fill(p, Rect::new(bar.x, bar.y, bar.w, 1.0), 0.0, [1.0, 1.0, 1.0, 0.18]);
-        let font = if s.chat_size == 2 { 15 } else { 13 };
+        let font = [11, 13, 15, 17][s.chat_font_size.min(3) as usize];
         preview_ticker_line(p, m, s, bar, font);
         p.rring(canvas, 16.0, 1.5, [1.0, 1.0, 1.0, 0.16]);
         ui::text_cut(p, m, &summary, canvas.x + canvas.w / 2.0, canvas.y + canvas.h + 18.0, canvas.w, 21, ui::DIM, ui::ALIGN_CENTER, false);
@@ -610,7 +715,7 @@ fn draw_chat_preview(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, 
         ui::text_cut(p, m, hint, canvas.x + canvas.w / 2.0, canvas.y + canvas.h + 50.0, canvas.w, 20, ui::FAINT, ui::ALIGN_CENTER, false);
         return;
     }
-    let pw = (crate::player::chat_width(s.chat_size) * 0.40).round();
+    let pw = (crate::player::chat_width(s) * 0.40).round();
     let ph = (canvas.h * s.chat_panel_height()).round().clamp(140.0, canvas.h);
     let px = if s.chat_right { canvas.x + canvas.w - pw } else { canvas.x };
     let py = if s.chat_top { canvas.y } else { canvas.y + canvas.h - ph };
@@ -685,7 +790,7 @@ fn draw_chat_preview(p: plx_ui::Painter, m: &dyn plx_machine::machine::Measure, 
     let layout = crate::i18n::tr(if s.chat_overlay { "Over the video" } else { "Beside the video" });
     let side = crate::i18n::tr(if s.chat_right { "Right" } else { "Left" });
     let vert = crate::i18n::tr(if s.chat_top { "Top" } else { "Bottom" });
-    let size = crate::i18n::tr(["Small", "Medium", "Large"][s.chat_size.min(2) as usize]);
+    let size = crate::i18n::tr(["Small", "Medium", "Large", "Extra large"][s.chat_font_size.min(3) as usize]);
     let summary = format!("{layout}  \u{00B7}  {side}  \u{00B7}  {vert}  \u{00B7}  {size}");
     ui::text_cut(p, m, &summary, canvas.x + canvas.w / 2.0, canvas.y + canvas.h + 18.0, canvas.w, 21, ui::DIM, ui::ALIGN_CENTER, false);
     let hint = crate::i18n::tr("Changes are shown live.");
@@ -704,7 +809,7 @@ impl Focusable<TwHost> for SettingsScreen {
                 reachable: AxisMask::BOTH,
                 edge: [EdgeRule::Geometric; 4],
                 extent: {
-                    let (x, top, w, row_h) = Self::right_geom(self.page);
+                    let (x, top, w, row_h) = Self::right_geom(self.page, n);
                     Rect::new(x, top, w, n as f32 * row_h)
                 },
                 len: n,
@@ -748,7 +853,7 @@ impl Focusable<TwHost> for SettingsScreen {
         if i >= n {
             return None;
         }
-        let r = Self::right_rect(self.page, i);
+        let r = Self::right_rect(self.page, i, n);
         Some(Placed { rect: r, rest_rect: r, clip: Rect::new(0.0, 0.0, 1920.0, 1080.0), index: Some(i as u32) })
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, TwHost>) -> FocusKey<u32> {
@@ -809,13 +914,13 @@ impl Screen<TwHost> for SettingsScreen {
         let s = &cx.views.store.settings;
         let compact = self.page == SettingsPage::Chat;
         for (i, opt) in opts.iter().enumerate() {
-            let r = Self::right_rect(self.page, i);
+            let r = Self::right_rect(self.page, i, opts.len());
             let elem = RIGHT_BASE + i as u32;
             let focused = cx.focus.current.is_some_and(|k| k.entry == self.entry && k.elem == elem);
             if focused {
                 ui::fill(p, r, 12.0, ui::ROW_FOCUS);
             }
-            let label_size = if compact { 24 } else { 28 };
+            let label_size = if compact { 24 } else if r.h < 52.0 { 22 } else { 28 };
             let ty = r.y + (r.h - label_size as f32 * 1.3) / 2.0;
             let ink = if focused { ui::WHITE } else { ui::DIM };
             let label = match opt {
@@ -865,6 +970,7 @@ impl Screen<TwHost> for SettingsScreen {
                     let v = match k {
                         InfoKey::AccountName => cx.views.store.account.clone().unwrap_or_default(),
                         InfoKey::Version => format!("twitchnative {}", env!("CARGO_PKG_VERSION")),
+                        InfoKey::Update => crate::update::status_text(),
                     };
                     ui::text_cut(p, m, &v, r.x + r.w - 26.0, ty + 1.0, 430.0, 25, ui::FAINT, ui::ALIGN_RIGHT, false);
                 }

@@ -165,21 +165,31 @@ fn followed_live_cards(tw: &Twitch, n: u32) -> Vec<Card> {
     }
 }
 
-fn home(tw: &Twitch, signed_in: bool) -> anyhow::Result<FeedData> {
+fn home(tw: &Twitch, signed_in: bool, settings: &Settings) -> anyhow::Result<FeedData> {
     let mut shelves: Vec<(String, Vec<Card>)> = Vec::new();
-    if signed_in {
+    if signed_in && settings.home_followed {
         let live = followed_live_cards(tw, 24);
         if !live.is_empty() {
             shelves.push((crate::i18n::tr("Followed live").to_string(), live));
         }
     }
-    let top = top_streams(tw, 24)?;
-    if !top.is_empty() {
-        shelves.push((crate::i18n::tr("Live channels").to_string(), top));
+    if settings.home_live {
+        let top = top_streams(tw, 24)?;
+        if !top.is_empty() {
+            shelves.push((crate::i18n::tr("Live channels").to_string(), top));
+        }
     }
-    let cats = top_categories(tw, 24)?;
-    if !cats.is_empty() {
-        shelves.push((crate::i18n::tr("Top categories").to_string(), cats));
+    if settings.home_categories {
+        let cats = top_categories(tw, 24)?;
+        if !cats.is_empty() {
+            shelves.push((crate::i18n::tr("Top categories").to_string(), cats));
+        }
+    }
+    if shelves.is_empty() {
+        return Ok(FeedData {
+            message: Some((crate::i18n::tr("All Home rows are hidden").into(), crate::i18n::tr("Turn some on in Settings > Interface.").into())),
+            ..Default::default()
+        });
     }
     Ok(FeedData { shelves, ..Default::default() })
 }
@@ -306,6 +316,21 @@ fn favorites_feed(tw: &Twitch, favorites: &[Favorite], settings: &Settings) -> a
     if !all.is_empty() {
         shelves.push((crate::i18n::tr("All favorites").to_string(), all));
     }
+    // Latest past broadcasts of favorite channels (up to 5 each).
+    let mut past: Vec<Card> = Vec::new();
+    for f in favorites {
+        if let Ok(list) = tw_core::vod::videos(tw, &f.login, Some(tw_core::vod::VideoKind::Archive), 5) {
+            for v in list {
+                past.push(video_card(&v));
+            }
+        }
+        if past.len() >= 60 {
+            break;
+        }
+    }
+    if !past.is_empty() {
+        shelves.push((crate::i18n::tr("Past broadcasts").to_string(), past));
+    }
     if shelves.is_empty() {
         return Ok(FeedData {
             message: Some((crate::i18n::tr("No favorites live now").into(), crate::i18n::tr("Check back later, or turn off Only live favorites in Settings.").into())),
@@ -414,7 +439,7 @@ pub fn load_feed(key: &FeedKey, token: Option<&str>, settings: &Settings, favori
     let tw = client(token);
     let signed_in = tw.auth.is_some();
     match key {
-        FeedKey::Section(Section::Home) => home(&tw, signed_in),
+        FeedKey::Section(Section::Home) => home(&tw, signed_in, settings),
         FeedKey::Section(Section::Following) => following(&tw, signed_in),
         FeedKey::Section(Section::Favorites) => favorites_feed(&tw, favorites, settings),
         FeedKey::Section(Section::Browse) => {
@@ -470,6 +495,34 @@ pub struct ResolvedPlay {
     pub duration_s: u64,
     pub live: bool,
     pub mature: bool,
+    /// Live: when the broadcast started (unix ms) and its announced archive id.
+    pub live_started_ms: u64,
+    pub archive_id: Option<String>,
+    /// VOD: when the past broadcast started (unix ms), for matching live bookmarks.
+    pub vod_started_ms: u64,
+}
+
+/// Parses a Twitch ISO timestamp ("2026-12-16T18:00:00Z") into unix milliseconds.
+pub fn parse_iso_ms(s: &str) -> u64 {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return 0;
+    }
+    let num = |a: usize, n: usize| s.get(a..a + n).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+    let (y, mo, d, h, mi, se) = (num(0, 4), num(5, 2), num(8, 2), num(11, 2), num(14, 2), num(17, 2));
+    if y < 1970 || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return 0;
+    }
+    // Days from civil (Howard Hinnant's algorithm), then seconds.
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + h * 3600 + mi * 60 + se;
+    if secs < 0 { 0 } else { (secs as u64) * 1000 }
 }
 
 /// Resolves a play request (live stream quality comes from the proxy; VOD/clip URLs from GQL).
@@ -491,6 +544,9 @@ pub fn resolve_play(arg: &crate::store::PlayArg, token: Option<&str>) -> anyhow:
         duration_s: arg.duration_s,
         live: arg.kind == PlayKind::Live,
         mature: false,
+        live_started_ms: 0,
+        archive_id: None,
+        vod_started_ms: 0,
     };
     match arg.kind {
         PlayKind::Live => {
@@ -499,6 +555,8 @@ pub fn resolve_play(arg: &crate::store::PlayArg, token: Option<&str>) -> anyhow:
                 Ok(Some(l)) => {
                     out.title = l.title.clone();
                     out.game = l.game.clone();
+                    out.live_started_ms = parse_iso_ms(&l.started_at);
+                    out.archive_id = l.archive.as_ref().map(|a| a.id.clone());
                 }
                 Ok(None) => return Err(anyhow!("{} is offline", arg.channel_name)),
                 Err(e) => crate::log(&format!("play: live info {}: {e:#}", arg.channel)),
@@ -523,22 +581,21 @@ pub fn resolve_play(arg: &crate::store::PlayArg, token: Option<&str>) -> anyhow:
             let vs = tw_core::hls::parse_master(&master, &master_url);
             out.master_url = master_url.clone();
             out.variants = vs.iter().filter(|v| v.height > 0).map(|v| (v.name.clone(), v.height, v.uri.clone())).collect();
-            if out.channel_name.is_empty() || out.title.is_empty() {
-                if let Ok(v) = tw_core::vod::video(&tw, &arg.id) {
-                    if out.title.is_empty() {
-                        out.title = v.title.clone();
-                    }
-                    if out.channel_name.is_empty() {
-                        out.channel_name = v.channel_name.clone();
-                    }
-                    if out.game.is_empty() {
-                        out.game = v.game.clone();
-                    }
-                    if out.duration_s == 0 {
-                        out.duration_s = v.length_seconds;
-                    }
-                    out.mature = v.mature;
+            if let Ok(v) = tw_core::vod::video(&tw, &arg.id) {
+                if out.title.is_empty() {
+                    out.title = v.title.clone();
                 }
+                if out.channel_name.is_empty() {
+                    out.channel_name = v.channel_name.clone();
+                }
+                if out.game.is_empty() {
+                    out.game = v.game.clone();
+                }
+                if out.duration_s == 0 {
+                    out.duration_s = v.length_seconds;
+                }
+                out.mature = v.mature;
+                out.vod_started_ms = parse_iso_ms(&v.published_at);
             }
             // The best media playlist tells us the broadcast's length, muted ranges and whether it still records.
             if let Some(v) = tw_core::hls::pick(&vs, 1080) {
@@ -666,6 +723,9 @@ mod tests {
             duration_s: 0,
             live: false,
             mature: false,
+            live_started_ms: 0,
+            archive_id: None,
+            vod_started_ms: 0,
         };
         assert_eq!(pick_vod_url(&r, 720, None).0, "https://m/master.m3u8", "Auto plays the master");
         assert_eq!(pick_vod_url(&r, 720, Some(720)).0, "https://720");

@@ -13,6 +13,35 @@ pub fn logo(p: Painter, x: f32, y: f32) {
     ui::text_raw(p, "twitchnative", x + 68.0, y + 1.0, 30, ui::WHITE, ui::ALIGN_LEFT, true);
 }
 
+/// Opens a card and, when it is a live stream, remembers the live channels of the same feed so
+/// Left / Right can switch between them during playback.
+pub fn open_card_queued(card: &Card, feed: Option<&Feed>, fx: &mut Effects<'_, TwHost>) {
+    if let Some(arg) = card.play_arg() {
+        if arg.kind == crate::store::PlayKind::Live {
+            let mut queue: Vec<crate::store::PlayArg> = Vec::new();
+            let mut pos = 0usize;
+            if let Some(f) = feed {
+                for c in &f.cards {
+                    if let Some(a) = c.play_arg() {
+                        if a.kind == crate::store::PlayKind::Live {
+                            if a.channel.eq_ignore_ascii_case(&arg.channel) {
+                                pos = queue.len();
+                            }
+                            queue.push(a);
+                        }
+                    }
+                }
+            }
+            if queue.is_empty() || !queue.iter().any(|a| a.channel.eq_ignore_ascii_case(&arg.channel)) {
+                queue = vec![arg.clone()];
+                pos = 0;
+            }
+            fx.push(Fx::App(crate::host::AppFx::SetChannelQueue(queue, pos)));
+        }
+    }
+    open_card(card, fx);
+}
+
 /// What activating a card does: plays a stream / past broadcast / clip or opens its page.
 pub fn open_card(card: &Card, fx: &mut Effects<'_, TwHost>) {
     match &card.target {

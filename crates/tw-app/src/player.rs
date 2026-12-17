@@ -32,21 +32,17 @@ pub fn note_position_ms(ms: u64) {
     POSITION_MS.store(ms, Ordering::Relaxed);
 }
 
-/// Chat panel width in pixels for the "Chat size" setting (small, medium, large).
-pub fn chat_width(size: u8) -> f32 {
-    match size {
-        0 => 360.0,
-        2 => 560.0,
-        _ => 450.0,
-    }
+/// Chat panel width in pixels for the continuous "Chat width" setting.
+pub fn chat_width(s: &crate::settings::Settings) -> f32 {
+    s.chat_width_px()
 }
 
 /// The chat panel rectangle `[x, y, w, h]` on the 1920x1080 canvas: the chosen side, top or bottom
-/// and height (the default full height fills the whole column). Overlay and beside layouts use
-/// the same panel box; in beside layout the picture shrinks to the remaining column.
+/// and continuous height. Overlay and beside layouts use the same panel box; in beside layout
+/// the picture shrinks to the remaining column.
 pub fn chat_panel_rect(s: &crate::settings::Settings) -> [f32; 4] {
-    let w = chat_width(s.chat_size);
-    let h = (1080.0 * s.chat_panel_height()).round().clamp(360.0, 1080.0);
+    let w = chat_width(s);
+    let h = (1080.0 * s.chat_panel_height()).round().clamp(320.0, 1080.0);
     let x = if s.chat_right { 1920.0 - w } else { 0.0 };
     let y = if s.chat_top { 0.0 } else { 1080.0 - h };
     [x, y, w, h]
@@ -69,11 +65,11 @@ pub fn chat_bg(s: &crate::settings::Settings) -> [f32; 3] {
 
 /// Where the video picture goes on the 1920x1080 canvas: full screen, or shrunk beside the chat
 /// when the chat is open in "beside the video" layout.
-pub fn video_rect(chat_open: bool, overlay: bool, chat_right: bool, chat_size: u8) -> [i32; 4] {
+pub fn video_rect(chat_open: bool, overlay: bool, chat_right: bool, chat_width_px: f32) -> [i32; 4] {
     if !chat_open || overlay {
         return [0, 0, 1920, 1080];
     }
-    let cw = chat_width(chat_size).round() as i32;
+    let cw = chat_width_px.round() as i32;
     let vw = 1920 - cw;
     let vh = ((vw as f32 * 9.0 / 16.0).round() as i32).clamp(1, 1080);
     let y = (1080 - vh) / 2;
@@ -133,6 +129,8 @@ mod tv {
         seen_breaks: u64,
         saver_name: String,
         pub silent: bool,
+        /// Playback speed for VODs / clips (com.webos.media/setPlayRate).
+        pub rate: f32,
     }
 
     impl Player {
@@ -166,6 +164,7 @@ mod tv {
                 seen_breaks: 0,
                 saver_name: String::new(),
                 silent: false,
+                rate: 1.0,
             }
         }
 
@@ -273,6 +272,7 @@ mod tv {
             self.reloads = 0;
             self.seen_breaks = 0;
             self.generation = self.proxy.switch(login);
+            self.rate = 1.0;
             crate::log(&format!("player: live {login}"));
         }
 
@@ -292,6 +292,7 @@ mod tv {
             self.last_pos_at = None;
             self.phase = Phase::Loading;
             self.load_sent = None;
+            self.rate = 1.0;
             crate::log(&format!("player: {} from {start:.0}s", if hls { "hls" } else { "file" }));
             self.load();
         }
@@ -300,6 +301,28 @@ mod tv {
             if !self.paused {
                 self.paused = true;
                 self.simple("pause");
+            }
+        }
+
+        /// Mutes or unmutes the loaded pipeline (volume 0 / 100), including after a reload.
+        pub fn set_silent(&mut self, silent: bool) {
+            self.silent = silent;
+            if let Some(mid) = &self.media_id {
+                let vol = if silent { 0 } else { 100 };
+                let _ = self.luna.call("luna://com.webos.media/setVolume", &format!(r#"{{"mediaId":"{mid}","volume":{vol}}}"#), TAG_OTHER);
+            }
+        }
+
+        /// VOD / clip playback speed (1x normal, 0.25..=2.0); live streams stay at 1x.
+        pub fn set_rate(&mut self, rate: f32) {
+            let rate = rate.clamp(0.25, 2.0);
+            self.rate = rate;
+            if let Some(mid) = &self.media_id {
+                let _ = self.luna.call(
+                    "luna://com.webos.media/setPlayRate",
+                    &format!(r#"{{"mediaId":"{mid}","playRate":{rate},"audioOutput":true}}"#),
+                    TAG_OTHER,
+                );
             }
         }
 
@@ -378,6 +401,10 @@ mod tv {
                 self.load();
             }
             while let Ok((tag, payload)) = self.replies.try_recv() {
+                if tag == crate::update::TAG_REPLY {
+                    crate::update::handle_reply(&payload);
+                    continue;
+                }
                 match tag {
                     tag if tag & TAG_LOAD_BIT != 0 => {
                         let seq = (tag & TAG_SEQ_MASK) as u32;
@@ -392,6 +419,14 @@ mod tv {
                                 let _ = self.luna.call("luna://com.webos.media/notifyForeground", &format!(r#"{{"connectionId":"{mid}"}}"#), TAG_OTHER);
                                 if self.silent {
                                     let _ = self.luna.call("luna://com.webos.media/setVolume", &format!(r#"{{"mediaId":"{mid}","volume":0}}"#), TAG_OTHER);
+                                }
+                                if (self.rate - 1.0).abs() > 0.001 {
+                                    let r = self.rate;
+                                    let _ = self.luna.call(
+                                        "luna://com.webos.media/setPlayRate",
+                                        &format!(r#"{{"mediaId":"{mid}","playRate":{r},"audioOutput":true}}"#),
+                                        TAG_OTHER,
+                                    );
                                 }
                                 let (method, extra) = if self.paused { ("pause", "") } else { ("play", "") };
                                 let _ = self.luna.call(&format!("luna://com.webos.media/{method}"), &format!(r#"{{"mediaId":"{mid}"{extra}}}"#), TAG_OTHER);

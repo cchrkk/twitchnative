@@ -75,7 +75,7 @@ impl StackPage<TwHost> for Rows {
     fn cards<'a>(&'a self, cx: &'a Cx<'_, TwHost>, k: usize) -> Option<CardsSrc<'a>> {
         let f = cx.views.store.feed(&self.key)?;
         let r = f.shelves.get(k)?;
-        Some(CardsSrc { cards: &f.cards[r.range.clone()] })
+        Some(CardsSrc { cards: &f.cards[r.range.clone()], favorites: &cx.views.store.favorites })
     }
     fn reveal_margin(&self, k: usize) -> f32 {
         if k == 0 {
@@ -218,7 +218,7 @@ impl BrowseScreen {
     }
 
     fn src<'a>(&self, cx: &'a Cx<'_, TwHost>) -> CardsSrc<'a> {
-        CardsSrc { cards: cx.views.store.feed(&self.key()).map(|f| f.cards.as_slice()).unwrap_or(&[]) }
+        CardsSrc { cards: cx.views.store.feed(&self.key()).map(|f| f.cards.as_slice()).unwrap_or(&[]), favorites: &cx.views.store.favorites }
     }
 
     fn relayout(&mut self) {
@@ -477,8 +477,9 @@ impl Machine<TwHost> for BrowseScreen {
             let view_ev = self.stack.on(&self.rows, ev, cx, fx);
             match view_ev {
                 Some(StackEvent::Card(_, CardEvent::Activate(e))) => {
-                    if let Some(card) = cx.views.store.feed(&self.key()).and_then(|f| f.cards.iter().find(|c| c.elem == e)) {
-                        common::open_card(card, fx);
+                    let feed = cx.views.store.feed(&self.key());
+                    if let Some(card) = feed.and_then(|f| f.cards.iter().find(|c| c.elem == e)) {
+                        common::open_card_queued(card, feed, fx);
                     }
                     return Handled::Yes;
                 }
@@ -499,8 +500,9 @@ impl Machine<TwHost> for BrowseScreen {
         }
         match self.grid.on(ev, cx, &src, fx) {
             Some(CardEvent::Activate(e)) => {
+                let feed = cx.views.store.feed(&self.key());
                 if let Some(card) = src.cards.iter().find(|c| c.elem == e) {
-                    common::open_card(card, fx);
+                    common::open_card_queued(card, feed, fx);
                 }
                 return Handled::Yes;
             }

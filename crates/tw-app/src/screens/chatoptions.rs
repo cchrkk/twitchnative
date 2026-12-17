@@ -10,13 +10,13 @@ use crate::ui;
 use plx_machine::machine::{Cx, Effects, Fx};
 use plx_ui::{Painter, Rect};
 
-pub const ROW_COUNT: usize = 10;
+pub const ROW_COUNT: usize = 15;
 const PANEL_W: f32 = 640.0;
-const PANEL_H: f32 = 880.0;
-const PANEL_Y: f32 = 90.0;
-const ROWS_TOP: f32 = 104.0;
-const ROW_H: f32 = 64.0;
-const ROW_BOX: f32 = 58.0;
+const PANEL_H: f32 = 960.0;
+const PANEL_Y: f32 = 60.0;
+const ROWS_TOP: f32 = 100.0;
+const ROW_H: f32 = 54.0;
+const ROW_BOX: f32 = 48.0;
 
 /// The panel sits on the side opposite the chat, so the chat stays visible while it changes.
 pub fn panel_rect(chat_right: bool) -> Rect {
@@ -55,26 +55,9 @@ pub fn apply(i: usize, dir: i32, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHos
             }))));
         }
         Opt::Choice(_, k) => {
-            if dir >= 0 {
-                fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut Settings| {
-                    settings::choice_cycle(s, k);
-                }))));
-            } else {
-                // Cycle backwards: forward is the only direction the Settings screen uses.
-                let back = match k {
-                    ChoiceKey::ChatOverlay => 2,
-                    ChoiceKey::ChatSize => 2,
-                    ChoiceKey::ChatHeight => 3,
-                    ChoiceKey::ChatBg => 5,
-                    ChoiceKey::ChatOpacity => 4,
-                    _ => 1,
-                };
-                fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut Settings| {
-                    for _ in 0..back {
-                        settings::choice_cycle(s, k);
-                    }
-                }))));
-            }
+            fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut Settings| {
+                settings::choice_step(s, k, dir);
+            }))));
         }
         _ => {}
     }
@@ -116,7 +99,7 @@ pub fn draw(p: Painter, m: &dyn plx_machine::machine::Measure, cx: &Cx<'_, TwHos
             _ => continue,
         };
         let inactive = s.chat_ticker
-            && matches!(opt, Opt::Choice(_, k) if matches!(k, ChoiceKey::ChatRight | ChoiceKey::ChatTop | ChoiceKey::ChatHeight));
+            && matches!(opt, Opt::Choice(_, k) if matches!(k, ChoiceKey::ChatRight | ChoiceKey::ChatTop | ChoiceKey::ChatHeightPct | ChoiceKey::ChatWidthPct));
         let ink = if focused {
             ui::WHITE
         } else if inactive {
@@ -124,18 +107,18 @@ pub fn draw(p: Painter, m: &dyn plx_machine::machine::Measure, cx: &Cx<'_, TwHos
         } else {
             ui::DIM
         };
-        let ty = r.y + (r.h - 25.0 * 1.3) / 2.0;
+        let ty = r.y + (r.h - 21.0 * 1.3) / 2.0;
         if is_toggle {
             let room = r.w - 18.0 - 82.0;
-            ui::text_cut(p, m, crate::i18n::tr(label), r.x + 18.0, ty, room, 25, ink, ui::ALIGN_LEFT, focused);
+            ui::text_cut(p, m, crate::i18n::tr(label), r.x + 18.0, ty, room, 21, ink, ui::ALIGN_LEFT, focused);
             let on = match opt {
                 Opt::Toggle(_, k) => settings::toggle_get(s, *k),
                 _ => false,
             };
-            let sw = Rect::new(r.x + r.w - 22.0 - 52.0, r.y + (r.h - 28.0) / 2.0, 52.0, 28.0);
-            ui::fill(p, sw, 14.0, if on { ui::accent() } else { [1.0, 1.0, 1.0, 0.20] });
-            let kx = if on { sw.x + sw.w - 4.0 - 20.0 } else { sw.x + 4.0 };
-            ui::fill(p, Rect::new(kx, sw.y + 4.0, 20.0, 20.0), 10.0, if on { ui::WHITE } else { [0.85, 0.85, 0.88, 1.0] });
+            let sw = Rect::new(r.x + r.w - 22.0 - 48.0, r.y + (r.h - 26.0) / 2.0, 48.0, 26.0);
+            ui::fill(p, sw, 13.0, if on { ui::accent() } else { [1.0, 1.0, 1.0, 0.20] });
+            let kx = if on { sw.x + sw.w - 4.0 - 18.0 } else { sw.x + 4.0 };
+            ui::fill(p, Rect::new(kx, sw.y + 4.0, 18.0, 18.0), 9.0, if on { ui::WHITE } else { [0.85, 0.85, 0.88, 1.0] });
         } else {
             let value = match opt {
                 Opt::Choice(_, k) => settings::choice_value(s, *k),
@@ -148,14 +131,14 @@ pub fn draw(p: Painter, m: &dyn plx_machine::machine::Measure, cx: &Cx<'_, TwHos
             } else {
                 ui::DIM
             };
-            ui::text_cut(p, m, crate::i18n::tr(label), r.x + 18.0, ty, r.w - 18.0 - 284.0, 25, ink, ui::ALIGN_LEFT, focused);
-            ui::text_cut(p, m, &value, r.x + r.w - 44.0, ty + 2.0, 232.0, 20, vink, ui::ALIGN_RIGHT, false);
+            ui::text_cut(p, m, crate::i18n::tr(label), r.x + 18.0, ty, r.w - 18.0 - 284.0, 21, ink, ui::ALIGN_LEFT, focused);
+            ui::text_cut(p, m, &value, r.x + r.w - 44.0, ty + 2.0, 232.0, 18, vink, ui::ALIGN_RIGHT, false);
             ui::text_raw(
                 p,
                 "\u{203A}",
                 r.x + r.w - 26.0,
                 ty - 2.0,
-                28,
+                24,
                 if inactive { [1.0, 1.0, 1.0, 0.22] } else { ui::FAINT },
                 ui::ALIGN_LEFT,
                 false,

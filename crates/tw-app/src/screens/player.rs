@@ -31,6 +31,7 @@ enum Ctrl {
     Chat,
     Write,
     Quality,
+    Speed,
     Options,
 }
 
@@ -43,8 +44,19 @@ fn controls(v: &PlayerView, chat_open: bool, can_write: bool) -> Vec<Ctrl> {
         c.push(Ctrl::Write);
     }
     c.push(Ctrl::Quality);
+    if !v.live {
+        c.push(Ctrl::Speed);
+    }
     c.push(Ctrl::Options);
     c
+}
+
+fn speed_label(rate: f32) -> String {
+    if (rate - rate.round()).abs() < 0.01 {
+        format!("{}x", rate.round() as i32)
+    } else {
+        format!("{rate}x")
+    }
 }
 
 const TICKER_GAP: f32 = 30.0;
@@ -101,8 +113,8 @@ fn ticker_entry_key(entry: &ChatEntry) -> String {
     }
 }
 
-fn ticker_item(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure) -> TickerItem {
-    let pe = prepare_entry(entry, s, m, 1.0e9);
+fn ticker_item(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure, own: &str) -> TickerItem {
+    let pe = prepare_entry(entry, s, m, 1.0e9, own);
     let mut pieces = Vec::new();
     let mut x = 0.0f32;
     for pp in pe.pieces {
@@ -118,12 +130,15 @@ fn ticker_item(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Me
     TickerItem { width: x, x: 0.0, pieces }
 }
 
-fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Settings, m: &dyn plx_machine::machine::Measure) {
+fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Settings, m: &dyn plx_machine::machine::Measure, own: &str) {
     let sig = 1
-        + ((s.chat_size.min(2) as u64) << 1)
-        + ((s.chat_timestamps as u64) << 4)
-        + ((s.chat_badges as u64) << 5)
-        + ((s.chat_emotes as u64) << 6);
+        + ((s.chat_font_size.min(3) as u64) << 1)
+        + ((s.chat_emote_size.min(2) as u64) << 4)
+        + ((s.chat_timestamps as u64) << 8)
+        + ((s.chat_badges as u64) << 9)
+        + ((s.chat_emotes as u64) << 10)
+        + ((s.chat_deleted_grey as u64) << 11)
+        + ((s.chat_hide_moderated as u64) << 12);
     if sig != cache.sig {
         cache.sig = sig;
         cache.initialized = false;
@@ -145,7 +160,7 @@ fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Setti
         match entries.iter().rposition(|e| ticker_entry_key(e) == cache.last_key) {
             Some(idx) => {
                 for e in &entries[idx + 1..] {
-                    let mut it = ticker_item(e, s, m);
+                    let mut it = ticker_item(e, s, m, own);
                     let tail = cache.items.back().map(|b| b.x + b.width).unwrap_or(0.0);
                     it.x = if cache.items.is_empty() { 1920.0 } else { 1920.0_f32.max(tail + TICKER_GAP) };
                     cache.items.push_back(it);
@@ -168,7 +183,7 @@ fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Setti
         let mut picks: Vec<TickerItem> = Vec::new();
         let mut total = 0.0f32;
         for i in (0..entries.len()).rev() {
-            let it = ticker_item(&entries[i], s, m);
+            let it = ticker_item(&entries[i], s, m, own);
             if !picks.is_empty() && (picks.len() >= TICKER_RECENT_N || total + it.width + TICKER_GAP > TICKER_RECENT_W) {
                 break;
             }
@@ -199,11 +214,7 @@ fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Setti
 }
 
 fn ticker_bar_rect(s: &Settings) -> Rect {
-    let h = match s.chat_size {
-        0 => 44.0,
-        2 => 58.0,
-        _ => 50.0,
-    };
+    let h = (s.chat_font_px() as f32 * 2.0 + 6.0).clamp(40.0, 86.0);
     Rect::new(0.0, 1080.0 - h, 1920.0, h)
 }
 
@@ -218,8 +229,35 @@ pub struct PlayerScreen {
     /// Set when BACK handed the playback to the mini player; Unmount must not stop it then.
     minimized: std::cell::Cell<bool>,
     ticker: std::cell::RefCell<TickerCache>,
+    /// Auto-refresh for live streams: attempts used since playback last worked,
+    /// and when the current dead phase was first seen (ms).
+    live_retries: std::cell::Cell<u8>,
+    live_retry_at: std::cell::Cell<u32>,
     chatopts_focus: std::cell::Cell<usize>,
     chatopts_prev: std::cell::Cell<bool>,
+    /// Last pointer click time/position (double-tap detection) and channel-switch OSD.
+    last_click_ms: std::cell::Cell<u32>,
+    last_click_xy: std::cell::Cell<(f32, f32)>,
+    osd_until: std::cell::Cell<u32>,
+    osd_dir: std::cell::Cell<i8>,
+}
+
+/// Remote colour button: 0 red, 1 green, 2 yellow, 3 blue. WebOS sends wcode 486..489 on the
+/// TV; the simulator (and some firmwares) use wcode/sym 403..406.
+fn color_index(sym: u32, wcode: u32) -> Option<usize> {
+    match wcode {
+        486 | 403 => Some(0),
+        487 | 404 => Some(1),
+        488 | 405 => Some(2),
+        489 | 406 => Some(3),
+        _ => match sym {
+            403 => Some(0),
+            404 => Some(1),
+            405 => Some(2),
+            406 => Some(3),
+            _ => None,
+        },
+    }
 }
 
 fn phase_tag(p: &Phase) -> u8 {
@@ -244,8 +282,14 @@ impl PlayerScreen {
             last_phase: std::cell::Cell::new(0),
             minimized: std::cell::Cell::new(false),
             ticker: std::cell::RefCell::new(TickerCache::default()),
+            live_retries: std::cell::Cell::new(0),
+            live_retry_at: std::cell::Cell::new(0),
             chatopts_focus: std::cell::Cell::new(0),
             chatopts_prev: std::cell::Cell::new(false),
+            last_click_ms: std::cell::Cell::new(0),
+            last_click_xy: std::cell::Cell::new((0.0, 0.0)),
+            osd_until: std::cell::Cell::new(0),
+            osd_dir: std::cell::Cell::new(0),
         }
     }
 
@@ -264,6 +308,66 @@ impl PlayerScreen {
         self.ticker.borrow().items.iter().any(|it| it.x + it.width > -40.0)
     }
 
+    /// The VOD progress bar hit area (a taller strip around the drawn line) on the HUD.
+    fn progress_rect(&self, cx: &Cx<'_, TwHost>, v: &PlayerView, s: &Settings) -> Rect {
+        let chat_open = cx.views.store.chat.open && v.chat_available;
+        let panel_chat = chat_open && !s.chat_ticker;
+        let vr_arr = crate::player::video_rect(panel_chat, s.chat_overlay, s.chat_right, crate::player::chat_width(s));
+        let vr = Rect::new(vr_arr[0] as f32, vr_arr[1] as f32, vr_arr[2] as f32, vr_arr[3] as f32);
+        let beside = panel_chat && !s.chat_overlay;
+        let cw = if panel_chat { crate::player::chat_width(s) } else { 0.0 };
+        let (hud_x, hud_w) = if beside {
+            (vr.x, vr.w)
+        } else if panel_chat && s.chat_right {
+            (0.0, 1920.0 - cw)
+        } else if panel_chat {
+            (cw, 1920.0 - cw)
+        } else {
+            (0.0, 1920.0)
+        };
+        Rect::new(hud_x + 46.0, 868.0, hud_w - 92.0, 52.0)
+    }
+
+    /// Runs a configured remote colour-button action; `Err(())` when the action leaves the player
+    /// (mini player), so the caller returns `Handled::No` to pop the screen.
+    fn run_remote_action(&mut self, action: &str, v: &PlayerView, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>) -> Result<(), ()> {
+        match action {
+            "chat" => {
+                fx.push(Fx::App(AppFx::ToggleChat));
+            }
+            "chat side" => fx.push(Fx::App(AppFx::ToggleChatSide)),
+            "chat layout" => fx.push(Fx::App(AppFx::CycleChatLayout)),
+            "chat settings" => {
+                if !cx.views.store.chat.open {
+                    fx.push(Fx::App(AppFx::ToggleChat));
+                }
+                fx.push(Fx::App(AppFx::SetChatOptions(true)));
+            }
+            "pause chat" => fx.push(Fx::App(AppFx::ToggleChatPause)),
+            "write" => {
+                if v.live && cx.views.store.signed_in && v.chat_available {
+                    fx.push(Fx::Nav(NavOp::Present(Arg::ChatInput)));
+                } else {
+                    fx.push(Fx::App(AppFx::Toast(crate::i18n::tr("Sign in to write in chat").to_string())));
+                }
+            }
+            "play pause" => fx.push(Fx::App(AppFx::TogglePause)),
+            "quality" => fx.push(Fx::Nav(NavOp::Present(Arg::Menu(MenuKind::Quality)))),
+            "pip" => {
+                if cx.views.store.settings.pip_enabled && v.target.is_some() && matches!(v.phase, Phase::Playing | Phase::Loading) {
+                    self.minimized.set(true);
+                    fx.push(Fx::App(AppFx::EnterPip));
+                    return Err(());
+                }
+                fx.push(Fx::App(AppFx::Toast(crate::i18n::tr("Turn on picture-in-picture while browsing in Settings").to_string())));
+            }
+            "reload" => fx.push(Fx::App(AppFx::ReloadPlay)),
+            _ => {}
+        }
+        crate::ui::animating();
+        Ok(())
+    }
+
     fn activate(&mut self, i: usize, v: &PlayerView, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>) {
         let chat_open = cx.views.store.chat.open && v.chat_available;
         let can_write = v.live && cx.views.store.signed_in && chat_open;
@@ -274,6 +378,7 @@ impl PlayerScreen {
             Ctrl::Chat => fx.push(Fx::App(AppFx::ToggleChat)),
             Ctrl::Write => fx.push(Fx::Nav(NavOp::Present(Arg::ChatInput))),
             Ctrl::Quality => fx.push(Fx::Nav(NavOp::Present(Arg::Menu(MenuKind::Quality)))),
+            Ctrl::Speed => fx.push(Fx::App(AppFx::CycleSpeed)),
             Ctrl::Options => fx.push(Fx::Nav(NavOp::Present(Arg::Menu(MenuKind::PlayerOptions)))),
         }
         self.show_hud(cx.views.now_ms);
@@ -322,6 +427,35 @@ impl Machine<TwHost> for PlayerScreen {
                 // Show the error / end overlay at once when playback fails or ends.
                 if changed {
                     fx.invalidate(plx_machine::present::Provenance::Lifecycle);
+                }
+                // Auto-refresh a live stream that stopped or failed: restart the
+                // same playback (the current target, which a raid may have changed)
+                // a few times, a few seconds apart, until it plays again or the
+                // attempts run out. Successful playback resets the counter.
+                if matches!(v.phase, Phase::Playing) {
+                    self.live_retries.set(0);
+                }
+                let dead = matches!(v.phase, Phase::Failed(_) | Phase::Ended);
+                if dead && changed {
+                    self.live_retry_at.set(now);
+                }
+                if dead && self.live_retries.get() < 3 {
+                    // Keep ticks coming so the retry below can fire on time.
+                    ui::animating();
+                }
+                if (now.wrapping_sub(self.osd_until.get()) as i32) < 0 {
+                    ui::animating();
+                }
+                if dead
+                    && matches!(self.arg.kind, crate::store::PlayKind::Live)
+                    && self.live_retries.get() < 3
+                    && now.wrapping_sub(self.live_retry_at.get()) >= 3000
+                {
+                    self.live_retries.set(self.live_retries.get() + 1);
+                    self.live_retry_at.set(now);
+                    let arg = v.target.clone().unwrap_or_else(|| self.arg.clone());
+                    fx.push(Fx::App(AppFx::StartPlay(arg)));
+                    ui::animating();
                 }
                 // While the HUD is up keep frames coming so the progress bar and the HUD's
                 // auto-hide update; chat messages ask for their own frames from the chat thread,
@@ -380,7 +514,51 @@ impl Machine<TwHost> for PlayerScreen {
         }
         let failed = v.phase.failed().is_some();
         let ended = v.phase == Phase::Ended;
-        if let ScreenEvent::Input(InputEvent { kind: InputKind::Key { key, edge, .. }, .. }) = ev {
+        if let ScreenEvent::Input(InputEvent { kind: InputKind::Key { key, sym, wcode, edge, .. }, .. }) = ev {
+            // Remote colour buttons: configurable actions in the player.
+            if *edge == Edge::Down {
+                if let Some(i) = color_index(*sym, *wcode) {
+                    let s = &cx.views.store.settings;
+                    let action = match i {
+                        0 => s.color_red.as_str(),
+                        1 => s.color_green.as_str(),
+                        2 => s.color_yellow.as_str(),
+                        _ => s.color_blue.as_str(),
+                    };
+                    if action != "none" {
+                        if self.run_remote_action(action, v, cx, fx).is_err() {
+                            return Handled::No;
+                        }
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                    }
+                    return Handled::Yes;
+                }
+            }
+            // Media transport keys: play/pause, rewind and fast-forward (VOD ±30 s).
+            if *edge == Edge::Down && matches!(key, Key::Other) {
+                let code = if *wcode != 0 { *wcode } else { *sym };
+                match code {
+                    451 if !v.live => {
+                        fx.push(Fx::App(AppFx::SeekBy(30.0)));
+                        self.show_hud(now);
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                        return Handled::Yes;
+                    }
+                    452 if !v.live => {
+                        fx.push(Fx::App(AppFx::SeekBy(-30.0)));
+                        self.show_hud(now);
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                        return Handled::Yes;
+                    }
+                    72 | 415 | 261 | 450 | 19 | 402 => {
+                        fx.push(Fx::App(AppFx::TogglePause));
+                        self.show_hud(now);
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                        return Handled::Yes;
+                    }
+                    _ => {}
+                }
+            }
             // Media / navigation keys only act on their press (and arrow repeats for seeking in the HUD).
             if *edge != Edge::Down && !(*edge == Edge::Repeat && matches!(key, Key::Left | Key::Right)) {
                 return Handled::Yes;
@@ -462,6 +640,18 @@ impl Machine<TwHost> for PlayerScreen {
                     fx.invalidate(plx_machine::present::Provenance::Input);
                     return Handled::Yes;
                 }
+                Key::Left | Key::Right if v.live => {
+                    if cx.views.store.settings.channel_switch {
+                        let dir = if *key == Key::Left { -1 } else { 1 };
+                        fx.push(Fx::App(AppFx::SwitchChannel(dir)));
+                        self.osd_dir.set(dir as i8);
+                        self.osd_until.set(now.wrapping_add(2500));
+                        ui::animating();
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                    }
+                    self.show_hud(now);
+                    return Handled::Yes;
+                }
                 Key::Up | Key::Down if shown => {
                     self.hud_until.set(now.wrapping_sub(1));
                     fx.invalidate(plx_machine::present::Provenance::Input);
@@ -475,9 +665,47 @@ impl Machine<TwHost> for PlayerScreen {
                 _ => return Handled::Yes,
             }
         }
+        // Scrubbing a past broadcast: drag along the progress bar.
+        if let ScreenEvent::Input(InputEvent { kind: InputKind::Drag { x, y, .. }, .. }) = ev {
+            if !v.live && v.duration_ms > 0 && self.hud_shown(now) && !failed && !ended {
+                let bar = self.progress_rect(cx, v, &cx.views.store.settings);
+                if *y >= bar.y && *y <= bar.y + bar.h {
+                    let frac = ((*x - bar.x) / bar.w).clamp(0.0, 1.0);
+                    let dur = v.duration_ms as f64 / 1000.0;
+                    fx.push(Fx::App(AppFx::SeekTo(frac as f64 * dur)));
+                    self.show_hud(now);
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                }
+                return Handled::Yes;
+            }
+        }
         if let ScreenEvent::Input(InputEvent { kind: InputKind::Click { x, y, .. }, .. }) = ev {
             if failed || ended {
                 return Handled::Yes;
+            }
+            // Double tap on the picture / player toggles play / pause (gesture).
+            let (px, py) = self.last_click_xy.get();
+            let prev = self.last_click_ms.get();
+            if prev != 0 && now.wrapping_sub(prev) <= 380 && (*x - px).abs() < 70.0 && (*y - py).abs() < 70.0 {
+                self.last_click_ms.set(0);
+                fx.push(Fx::App(AppFx::TogglePause));
+                self.show_hud(now);
+                fx.invalidate(plx_machine::present::Provenance::Input);
+                return Handled::Yes;
+            }
+            self.last_click_ms.set(now);
+            self.last_click_xy.set((*x, *y));
+            // Click on the VOD progress bar seeks to that position.
+            if !v.live && v.duration_ms > 0 && self.hud_shown(now) {
+                let bar = self.progress_rect(cx, v, &cx.views.store.settings);
+                if *x >= bar.x && *x <= bar.x + bar.w && *y >= bar.y && *y <= bar.y + bar.h {
+                    let frac = ((*x - bar.x) / bar.w).clamp(0.0, 1.0);
+                    let dur = v.duration_ms as f64 / 1000.0;
+                    fx.push(Fx::App(AppFx::SeekTo(frac as f64 * dur)));
+                    self.show_hud(now);
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                    return Handled::Yes;
+                }
             }
             let chat_open = cx.views.store.chat.open && v.chat_available;
             let can_write = v.live && cx.views.store.signed_in;
@@ -599,6 +827,8 @@ struct PreparedEntry {
     pieces: Vec<PlacedPiece>,
     height: f32,
     gap: f32,
+    /// The message mentions the signed-in viewer (@name): drawn with an accent bar.
+    highlight: bool,
 }
 
 fn text_tokens(text: &str, color: [f32; 4], bold: bool, size: i32) -> Vec<Piece> {
@@ -636,20 +866,30 @@ fn piece_width(m: &dyn plx_machine::machine::Measure, p: &Piece) -> f32 {
     }
 }
 
-fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure, max_w: f32) -> PreparedEntry {
-    let (size, line_h) = match s.chat_size {
-        0 => (21, 27.0),
-        2 => (29, 38.0),
-        _ => (25, 33.0),
-    };
+fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure, max_w: f32, own: &str) -> PreparedEntry {
+    let size = s.chat_font_px();
+    let line_h = (size as f32 * 1.32).round();
     let mut toks: Vec<(Piece, f32)> = Vec::new();
+    let mut highlight = false;
     match entry {
         ChatEntry::Info(text) => {
             for p in text_tokens(text, [1.0, 0.85, 0.45, 1.0], false, size) {
                 toks.push((p, 0.0));
             }
         }
-        ChatEntry::Msg { name, color, badges, parts, ts_ms, action, notice, .. } => {
+        ChatEntry::Msg { name, color, badges, parts, ts_ms, action, notice, deleted, .. } => {
+            // Deleted / moderated messages kept in the list: grey and subdued. The
+            // renderer has no italic face, so "italic" is approximated by the grey,
+            // low-alpha ink and a leading slash marker on the name.
+            let del = *deleted;
+            // A message mentioning the signed-in viewer gets the accent treatment.
+            if !own.is_empty() && !*notice && !*action {
+                let needle = format!("@{}", own.to_lowercase());
+                highlight = parts.iter().any(|p| match p {
+                    tw_core::chatmsg::Segment::Text(t) | tw_core::chatmsg::Segment::Highlight(t) | tw_core::chatmsg::Segment::Link(t) => t.to_lowercase().contains(&needle),
+                    tw_core::chatmsg::Segment::Emote(_) => false,
+                });
+            }
             if s.chat_timestamps {
                 toks.push((Piece::Text { s: format!("{} ", fmt_time_local(*ts_ms)), color: [1.0, 1.0, 1.0, 0.40], bold: false, size: size - 4 }, 0.0));
             }
@@ -661,31 +901,42 @@ fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::
                         }
                     }
                 }
-                let name_color = [color[0], color[1], color[2], 1.0];
-                toks.push((Piece::Text { s: format!("{name}{}", if *action { " " } else { ": " }), color: name_color, bold: true, size }, 0.0));
+                let name_color = if del { [0.55, 0.55, 0.60, 0.78] } else if highlight { ui::accent() } else { [color[0], color[1], color[2], 1.0] };
+                let shown_name = if del { format!("/{name}") } else { name.to_string() };
+                toks.push((Piece::Text { s: format!("{shown_name}{}", if *action { " " } else { ": " }), color: name_color, bold: !del, size }, 0.0));
             }
-            let body_color = if *notice { [1.0, 0.84, 0.42, 1.0] } else if *action { [color[0], color[1], color[2], 0.95] } else { [0.94, 0.94, 0.96, 0.96] };
+            let body_color = if del {
+                [0.55, 0.55, 0.60, 0.82]
+            } else if *notice {
+                [1.0, 0.84, 0.42, 1.0]
+            } else if *action {
+                [color[0], color[1], color[2], 0.95]
+            } else {
+                [0.94, 0.94, 0.96, 0.96]
+            };
             for part in parts {
                 use tw_core::chatmsg::Segment as S;
                 match part {
                     S::Text(t) | S::Highlight(t) => {
-                        let c = if matches!(part, S::Highlight(_)) { [0.75, 0.62, 1.0, 1.0] } else { body_color };
+                        let c = if del {
+                            body_color
+                        } else if matches!(part, S::Highlight(_)) {
+                            [0.75, 0.62, 1.0, 1.0]
+                        } else {
+                            body_color
+                        };
                         for p in text_tokens(t, c, false, size) {
                             toks.push((p, 0.0));
                         }
                     }
                     S::Link(t) => {
-                        for p in text_tokens(t, [0.55, 0.72, 1.0, 1.0], false, size) {
+                        for p in text_tokens(t, if del { body_color } else { [0.55, 0.72, 1.0, 1.0] }, false, size) {
                             toks.push((p, 0.0));
                         }
                     }
                     S::Emote(e) => {
                         if s.chat_emotes {
-                            let es = match s.chat_size {
-                                0 => 26.0,
-                                2 => 38.0,
-                                _ => 32.0,
-                            };
+                            let es = s.chat_emote_px();
                             toks.push((Piece::Image { url: e.url.clone(), size: es, rad: 0.0 }, 0.0));
                         } else {
                             toks.push((Piece::Text { s: e.name.clone(), color: body_color, bold: false, size }, 0.0));
@@ -771,7 +1022,7 @@ fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::
     }
     // A space token at a line start looks odd; harmless.
     let height = y + line_h + 4.0;
-    PreparedEntry { pieces, height, gap: 6.0 }
+    PreparedEntry { pieces, height, gap: 6.0, highlight }
 }
 
 impl PlayerScreen {
@@ -786,7 +1037,8 @@ impl PlayerScreen {
         ui::fill(p, Rect::new(0.0, bar.y, 1920.0, 1.5), 0.0, [1.0, 1.0, 1.0, 0.18]);
         let now = cx.views.now_ms;
         let mut cache = self.ticker.borrow_mut();
-        ticker_sync(&mut cache, chat, s, m);
+        let own = cx.views.store.account.clone().unwrap_or_default();
+        ticker_sync(&mut cache, chat, s, m, &own);
         let dt = if cache.last_ms == 0 { 0.0 } else { now.wrapping_sub(cache.last_ms).min(100) as f32 / 1000.0 };
         cache.last_ms = now;
         if dt > 0.0 {
@@ -858,7 +1110,9 @@ impl PlayerScreen {
         p.rring(panel, rad, 1.4, [1.0, 1.0, 1.0, 0.14]);
         // Header.
         ui::text_raw(p, "Chat", panel.x + 18.0, panel.y + 18.0, 30, [1.0, 1.0, 1.0, 1.0], ui::ALIGN_LEFT, true);
-        if !chat.status.is_empty() {
+        if chat.paused {
+            ui::text_raw(p, crate::i18n::tr("Paused"), panel.x + panel.w - 18.0, panel.y + 24.0, 20, [1.0, 0.84, 0.25, 1.0], ui::ALIGN_RIGHT, false);
+        } else if !chat.status.is_empty() {
             let st = crate::i18n::tr(&chat.status);
             ui::text_raw(p, st, panel.x + panel.w - 18.0, panel.y + 24.0, 20, [1.0, 1.0, 1.0, 0.45], ui::ALIGN_RIGHT, false);
         }
@@ -868,11 +1122,12 @@ impl PlayerScreen {
         let input = chat_input_rect(panel);
         let area = Rect::new(panel.x + 14.0, panel.y + 70.0, panel.w - 28.0, (panel.h - 70.0 - 86.0).max(60.0));
         let max_w = area.w - 6.0;
+        let own = cx.views.store.account.clone().unwrap_or_default();
         // Lay out from the newest message back until the panel is full.
         let mut prepared: Vec<PreparedEntry> = Vec::new();
         let mut total = 0.0;
         for e in chat.entries.iter().rev().take(80) {
-            let pe = prepare_entry(e, s, m, max_w);
+            let pe = prepare_entry(e, s, m, max_w, &own);
             let need = pe.height + pe.gap;
             if total + need > area.h && !prepared.is_empty() {
                 break;
@@ -882,6 +1137,12 @@ impl PlayerScreen {
         }
         let mut y = area.y + (area.h - total).max(0.0);
         for pe in prepared.iter().rev() {
+            if pe.highlight {
+                // Mention of the signed-in viewer: accent bar on the left edge.
+                let mut acc = ui::accent();
+                acc[3] = 0.9;
+                ui::fill(p, Rect::new(area.x - 9.0, y + 2.0, 4.0, (pe.height - 6.0).max(6.0)), 2.0, acc);
+            }
             for pp in &pe.pieces {
                 let px = area.x + pp.x;
                 let py = y + pp.y;
@@ -952,7 +1213,7 @@ impl Screen<TwHost> for PlayerScreen {
         let s = &cx.views.store.settings;
         let chat_open = cx.views.store.chat.open && v.chat_available;
         let panel_chat = chat_open && !s.chat_ticker;
-        let vr_arr = crate::player::video_rect(panel_chat, s.chat_overlay, s.chat_right, s.chat_size);
+        let vr_arr = crate::player::video_rect(panel_chat, s.chat_overlay, s.chat_right, crate::player::chat_width(s));
         let vr = Rect::new(vr_arr[0] as f32, vr_arr[1] as f32, vr_arr[2] as f32, vr_arr[3] as f32);
         let beside = panel_chat && !s.chat_overlay;
         if beside {
@@ -962,15 +1223,7 @@ impl Screen<TwHost> for PlayerScreen {
             ui::fill(p, Rect::new(0.0, vr.y, vr.x, vr.h), 0.0, bg);
             ui::fill(p, Rect::new(vr.x + vr.w, vr.y, 1920.0 - (vr.x + vr.w), vr.h), 0.0, bg);
         }
-        // Simulator: no video plane exists, so draw a stand-in where the picture would be.
-        #[cfg(windows)]
-        {
-            ui::fill(p, vr, 0.0, [0.075, 0.085, 0.115, 1.0]);
-            if !v.title.is_empty() {
-                ui::text_raw(p, &format!("video \u{00B7} {}", crate::store::fmt_clock_ms(v.position_ms)), vr.x + vr.w / 2.0, vr.y + vr.h / 2.0 - 34.0, 26, [1.0, 1.0, 1.0, 0.45], ui::ALIGN_CENTER, false);
-                ui::text_cut(p, m, &v.title, vr.x + vr.w / 2.0, vr.y + vr.h / 2.0 + 6.0, vr.w - 120.0, 30, [1.0, 1.0, 1.0, 0.62], ui::ALIGN_CENTER, true);
-            }
-        }
+        // Simulator: the decoded video was drawn behind this UI plane before the screen.
         // Chat panel: the chosen side, vertical anchor and height. The ticker draws along the bottom.
         if panel_chat {
             let pa = crate::player::chat_panel_rect(s);
@@ -983,7 +1236,7 @@ impl Screen<TwHost> for PlayerScreen {
             let (lx, ly, lw, lh) = if beside {
                 (vr.x, vr.y, vr.w, vr.h)
             } else if panel_chat {
-                let cw = crate::player::chat_width(s.chat_size);
+                let cw = crate::player::chat_width(s);
                 if s.chat_right {
                     (0.0, 0.0, 1920.0 - cw, 1080.0)
                 } else {
@@ -1029,7 +1282,7 @@ impl Screen<TwHost> for PlayerScreen {
         // 16:9 picture itself when the chat sits beside it.
         let chatopts = cx.views.store.chat_options_open && v.chat_available;
         let shown = self.hud_shown(now) && !chatopts;
-        let cw = if panel_chat { crate::player::chat_width(s.chat_size) } else { 0.0 };
+        let cw = if panel_chat { crate::player::chat_width(s) } else { 0.0 };
         let (hud_x, hud_w) = if beside {
             (vr.x, vr.w)
         } else if panel_chat && s.chat_right {
@@ -1116,6 +1369,7 @@ impl Screen<TwHost> for PlayerScreen {
                     }
                     Ctrl::Write => (ui::icon::Kind::Send, crate::i18n::tr("Write").to_string(), 0.0),
                     Ctrl::Quality => (ui::icon::Kind::Expand, crate::i18n::trf("Quality: {}", &[&v.quality]), 0.0),
+                    Ctrl::Speed => (ui::icon::Kind::Play, crate::i18n::trf("Speed: {}", &[&speed_label(v.speed)]), 0.0),
                     Ctrl::Options => (ui::icon::Kind::Gear, crate::i18n::tr("Options").to_string(), 0.0),
                 };
                 let tw = ui::text_width(m, &label, 26, true);
@@ -1149,6 +1403,24 @@ impl Screen<TwHost> for PlayerScreen {
         }
         if chat_open && s.chat_ticker {
             self.draw_ticker(p, cx, m, s);
+        }
+        // Channel switch OSD card (next / previous channel preview while on a live stream).
+        if (now.wrapping_sub(self.osd_until.get()) as i32) < 0 && !chatopts {
+            let dir = self.osd_dir.get();
+            let card = Rect::new(48.0, 760.0, 560.0, 168.0);
+            ui::fill(p, card, 18.0, [0.06, 0.065, 0.085, 0.92]);
+            let acc = ui::accent();
+            p.rring(card, 18.0, 2.0, [acc[0], acc[1], acc[2], 0.95]);
+            let name = if v.channel_name.is_empty() { v.channel.clone() } else { v.channel_name.clone() };
+            let label = crate::i18n::tr(if dir < 0 { "Previous channel" } else { "Next channel" });
+            ui::text_raw(p, label, card.x + 22.0, card.y + 16.0, 20, acc, ui::ALIGN_LEFT, true);
+            common::avatar(p, &v.avatar, &name, Rect::new(card.x + 22.0, card.y + 50.0, 84.0, 84.0));
+            ui::text_cut(p, m, &name, card.x + 122.0, card.y + 48.0, card.w - 142.0, 30, ui::WHITE, ui::ALIGN_LEFT, true);
+            let title = if v.title.is_empty() { v.game.clone() } else { v.title.clone() };
+            ui::text_cut(p, m, &title, card.x + 122.0, card.y + 92.0, card.w - 142.0, 22, ui::DIM, ui::ALIGN_LEFT, false);
+            if !v.game.is_empty() {
+                ui::text_cut(p, m, &v.game, card.x + 122.0, card.y + 124.0, card.w - 142.0, 20, ui::FAINT, ui::ALIGN_LEFT, false);
+            }
         }
         if chatopts {
             crate::screens::chatoptions::draw(p, m, cx, self.chatopts_focus.get());
@@ -1192,10 +1464,10 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text("STROGOKING2026STROGOKING2026STROGOKING2026".repeat(4))],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         let max_w = 150.0;
-        let pe = prepare_entry(&entry, &s, &Fixed, max_w);
+        let pe = prepare_entry(&entry, &s, &Fixed, max_w, "");
         assert!(pe.pieces.len() > 3, "long word must be split into several pieces");
         for p in &pe.pieces {
             assert!(p.w <= max_w + 0.01, "piece wider than the panel: {}", p.w);
@@ -1217,10 +1489,10 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text(format!("hello {pasta} tail words"))],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         let max_w = 150.0;
-        let pe = prepare_entry(&entry, &s, &Fixed, max_w);
+        let pe = prepare_entry(&entry, &s, &Fixed, max_w, "");
         for p in &pe.pieces {
             assert!(p.x + p.w <= max_w + 0.01, "piece runs past the panel edge: {} + {}", p.x, p.w);
         }
@@ -1250,7 +1522,7 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text(format!("m{id}"))],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         let mut chat = crate::store::ChatView::default();
         // Past the 250-entry cap: every push drains the oldest entry from the front.
@@ -1258,18 +1530,18 @@ mod tests {
             chat.push(msg(i));
         }
         let mut cache = TickerCache::default();
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         let n = cache.items.len();
         let first_x = cache.items.front().unwrap().x;
         assert!(n >= 2, "ticker should start with the recent messages queued");
 
         chat.push(msg(260));
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         assert_eq!(cache.items.len(), n + 1, "the new message must append, not reset the ticker");
         assert_eq!(cache.items.front().unwrap().x, first_x, "queued messages must not jump position");
 
         chat.push(msg(261));
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         assert_eq!(cache.items.len(), n + 2);
         assert_eq!(cache.items.front().unwrap().x, first_x);
     }
@@ -1286,12 +1558,12 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text(format!("m{id}"))],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         let mut chat = crate::store::ChatView::default();
         chat.push(msg(1));
         let mut cache = TickerCache::default();
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         assert_eq!(ticker_speed(&cache.items), TICKER_SPEED, "no backlog: base speed");
 
         // One message on screen, one far beyond the right edge (busy-chat backlog).
@@ -1302,9 +1574,31 @@ mod tests {
         assert!(fast <= TICKER_MAX_SPEED);
 
         chat.push(msg(2));
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         assert_eq!(cache.items.front().unwrap().x, 1000.0, "the visible message must stay");
         assert_eq!(cache.items.len(), 3, "nothing is dropped: the new message queues behind");
         assert_eq!(cache.items.back().unwrap().x, 6000.0 + 500.0 + TICKER_GAP);
+    }
+
+    #[test]
+    fn a_message_mentioning_me_is_highlighted() {
+        let s = Settings::default();
+        let mk = |text: &str| ChatEntry::Msg {
+            id: "1".into(),
+            login: "someone".into(),
+            name: "someone".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text(text.into())],
+            ts_ms: 0,
+            action: false,
+            notice: false,deleted: false,
+        };
+        let pe = prepare_entry(&mk("hey @Viewer look at this"), &s, &Fixed, 400.0, "viewer");
+        assert!(pe.highlight, "@mention of the signed-in viewer must highlight");
+        let pe = prepare_entry(&mk("hey @someone else"), &s, &Fixed, 400.0, "viewer");
+        assert!(!pe.highlight, "mentions of others must not highlight");
+        let pe = prepare_entry(&mk("hey @Viewer"), &s, &Fixed, 400.0, "");
+        assert!(!pe.highlight, "signed out: nothing to highlight");
     }
 }

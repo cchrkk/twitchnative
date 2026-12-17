@@ -97,7 +97,7 @@ impl StackPage<TwHost> for Rows {
     fn cards<'a>(&'a self, cx: &'a Cx<'_, TwHost>, k: usize) -> Option<CardsSrc<'a>> {
         let f = cx.views.store.feed(&self.key)?;
         let r = f.shelves.get(k)?;
-        Some(CardsSrc { cards: &f.cards[r.range.clone()] })
+        Some(CardsSrc { cards: &f.cards[r.range.clone()], favorites: &cx.views.store.favorites })
     }
     fn reveal_margin(&self, k: usize) -> f32 {
         if k == 0 {
@@ -181,7 +181,7 @@ impl FeedScreen {
     }
 
     fn src<'a>(&self, cx: &'a Cx<'_, TwHost>) -> CardsSrc<'a> {
-        CardsSrc { cards: self.feed(cx).map(|f| f.cards.as_slice()).unwrap_or(&[]) }
+        CardsSrc { cards: self.feed(cx).map(|f| f.cards.as_slice()).unwrap_or(&[]), favorites: &cx.views.store.favorites }
     }
 
     fn channel_login(&self) -> Option<&str> {
@@ -269,6 +269,16 @@ impl Machine<TwHost> for FeedScreen {
                 Handled::Yes
             }
             ScreenEvent::Async(..) => {
+                // When a category/grid finishes loading, put focus on its first stream.
+                if let Some(f) = self.feed(cx) {
+                    if let Some(c) = f.cards.first() {
+                        let cur_ok = cx.focus.current.is_some_and(|k| k.entry == self.entry && f.cards.iter().any(|x| x.elem == k.elem));
+                        if !cur_ok {
+                            self.focus_req.set(Some(c.elem));
+                            fx.invalidate(plx_machine::present::Provenance::Input);
+                        }
+                    }
+                }
                 fx.invalidate(plx_machine::present::Provenance::Lifecycle);
                 Handled::Yes
             }
@@ -288,8 +298,9 @@ impl Machine<TwHost> for FeedScreen {
         if phase == Phase::Shelves {
             match self.stack.on(&self.rows, ev, cx, fx) {
                 Some(StackEvent::Card(_, CardEvent::Activate(e))) => {
-                    if let Some(card) = self.feed(cx).and_then(|f| f.cards.iter().find(|c| c.elem == e)) {
-                        common::open_card(card, fx);
+                    let feed = self.feed(cx);
+                    if let Some(card) = feed.and_then(|f| f.cards.iter().find(|c| c.elem == e)) {
+                        common::open_card_queued(card, feed, fx);
                     }
                     return Handled::Yes;
                 }
@@ -308,8 +319,9 @@ impl Machine<TwHost> for FeedScreen {
             let src = self.src(cx);
             match self.grid.on(ev, cx, &src, fx) {
                 Some(CardEvent::Activate(e)) => {
-                    if let Some(card) = self.feed(cx).and_then(|f| f.cards.iter().find(|c| c.elem == e)) {
-                        common::open_card(card, fx);
+                    let feed = self.feed(cx);
+                    if let Some(card) = feed.and_then(|f| f.cards.iter().find(|c| c.elem == e)) {
+                        common::open_card_queued(card, feed, fx);
                     }
                     return Handled::Yes;
                 }
@@ -346,11 +358,13 @@ impl Focusable<TwHost> for FeedScreen {
         }
         match phase_of(cx, &self.key) {
             Phase::Shelves => self.stack.view(&self.rows).groups(cx, out),
-            _ => out.push(self.grid.group_spec(G, self.src(cx).cards.len())),
+            // Keep one placeholder seat while the grid is loading so focus has somewhere to sit
+            // and reconcile can land on the first stream as soon as the cards arrive.
+            _ => out.push(self.grid.group_spec(G, self.src(cx).cards.len().max(1))),
         }
     }
     fn group_of(&self, key: &u32, cx: &Cx<'_, TwHost>) -> Option<GroupId> {
-        if is_button(*key) {
+        if self.channel_login().is_some() && is_button(*key) {
             return Some(G_BTN);
         }
         if phase_of(cx, &self.key) == Phase::Shelves {
@@ -359,7 +373,7 @@ impl Focusable<TwHost> for FeedScreen {
         Some(G)
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, TwHost>) -> Step<u32> {
-        if is_button(key.elem) {
+        if self.channel_login().is_some() && is_button(key.elem) {
             let rects = button_rects();
             let i = rects.iter().position(|(e, _)| *e == key.elem).unwrap_or(0);
             let to = |e: u32| Step::Move(FocusKey { entry: self.entry, elem: e });
@@ -402,7 +416,8 @@ impl Focusable<TwHost> for FeedScreen {
         };
         let _ = want;
         let src = self.src(cx);
-        if is_button(want.elem) {
+        let has_buttons = self.channel_login().is_some();
+        if has_buttons && is_button(want.elem) {
             return want;
         }
         if phase_of(cx, &self.key) == Phase::Shelves {
@@ -413,7 +428,8 @@ impl Focusable<TwHost> for FeedScreen {
         } else {
             match src.cards.first() {
                 Some(c) => FocusKey { entry: self.entry, elem: c.elem },
-                None => FocusKey { entry: self.entry, elem: BTN_FOLLOW },
+                None if has_buttons => FocusKey { entry: self.entry, elem: BTN_FOLLOW },
+                None => FocusKey { entry: self.entry, elem: 0 },
             }
         }
     }

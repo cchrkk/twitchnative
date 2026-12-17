@@ -34,9 +34,14 @@ enum Act {
     OpenMenu(MenuKind),
     Quality(Option<u32>),
     Chat(bool),
+    TogglePauseChat,
     WriteChat,
     OpenChatOptions,
     TogglePip,
+    CyclePipCorner,
+    CyclePipSize,
+    SaveLivePosition,
+    CycleSpeed,
     CycleSleep,
     ReloadPlay,
     ToggleFavorite(Favorite),
@@ -170,10 +175,17 @@ impl MenuScreen {
                 v.push(row_val("Quality", pv.quality.clone(), Act::OpenMenu(MenuKind::Quality)));
                 if pv.chat_available {
                     v.push(row_val("Chat", crate::i18n::tr(if cx.views.store.chat.open { "On" } else { "Off" }), Act::Chat(!cx.views.store.chat.open)));
+                    v.push(row_val("Pause chat", crate::i18n::tr(if cx.views.store.chat.paused { "On" } else { "Off" }), Act::TogglePauseChat));
                     v.push(row("Chat settings", Act::OpenChatOptions));
                 }
                 if pv.chat_available && pv.live && cx.views.store.chat.open && cx.views.store.signed_in {
                     v.push(row("Write in chat…", Act::WriteChat));
+                }
+                if pv.live {
+                    v.push(row("Save position for the VOD", Act::SaveLivePosition));
+                } else if pv.target.is_some() {
+                    let sp = if (pv.speed - pv.speed.round()).abs() < 0.01 { format!("{}x", pv.speed.round() as i32) } else { format!("{}x", pv.speed) };
+                    v.push(row_val("Playback speed", sp, Act::CycleSpeed));
                 }
                 v.push(row_val("Sleep timer", sleep_value(cx.views.store, cx.views.now_ms), Act::CycleSleep));
                 v.push(row("Reload", Act::ReloadPlay));
@@ -181,6 +193,16 @@ impl MenuScreen {
                     "Picture-in-picture while browsing",
                     crate::i18n::tr(if s.pip_enabled { "On" } else { "Off" }),
                     Act::TogglePip,
+                ));
+                v.push(row_val(
+                    "Picture-in-picture corner",
+                    crate::i18n::tr(["Bottom right", "Bottom left", "Top right", "Top left"][s.pip_corner.min(3) as usize]),
+                    Act::CyclePipCorner,
+                ));
+                v.push(row_val(
+                    "Picture-in-picture size",
+                    crate::i18n::tr(["Small", "Medium", "Large"][s.pip_size.min(2) as usize]),
+                    Act::CyclePipSize,
                 ));
                 if let Some(t) = &pv.target {
                     if t.kind == PlayKind::Live {
@@ -272,6 +294,10 @@ impl MenuScreen {
                 }
                 dismiss(fx, self.entry);
             }
+            Act::TogglePauseChat => {
+                // Stay in the menu so the On/Off value updates in place.
+                fx.push(Fx::App(AppFx::ToggleChatPause));
+            }
             Act::WriteChat => {
                 fx.push(Fx::Nav(NavOp::Replace(Arg::ChatInput)));
             }
@@ -285,6 +311,21 @@ impl MenuScreen {
             Act::TogglePip => {
                 let on = cx.views.store.settings.pip_enabled;
                 fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut crate::settings::Settings| s.pip_enabled = !on))));
+            }
+            Act::CyclePipCorner => {
+                let cur = cx.views.store.settings.pip_corner;
+                fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut crate::settings::Settings| s.pip_corner = (cur + 1) % 4))));
+            }
+            Act::CyclePipSize => {
+                let cur = cx.views.store.settings.pip_size;
+                fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut crate::settings::Settings| s.pip_size = (cur + 1) % 3))));
+            }
+            Act::SaveLivePosition => {
+                fx.push(Fx::App(AppFx::SaveLiveBookmark));
+                dismiss(fx, self.entry);
+            }
+            Act::CycleSpeed => {
+                fx.push(Fx::App(AppFx::CycleSpeed));
             }
             Act::CycleSleep => {
                 let next = sleep_cycle(cx.views.store, cx.views.now_ms);

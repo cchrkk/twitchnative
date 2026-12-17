@@ -123,6 +123,7 @@ fn entry_of(msg: &tw_core::chatmsg::ChatMessage, badges: &HashMap<String, String
         ts_ms: msg.tmi_sent_ts.unwrap_or(now_ms),
         action: msg.is_action,
         notice: false,
+        deleted: false,
     }
 }
 
@@ -144,6 +145,7 @@ fn notice_of(n: &tw_core::chatmsg::UserNotice, now_ms: u64) -> ChatEntry {
         ts_ms: n.tmi_sent_ts.unwrap_or(now_ms),
         action: false,
         notice: true,
+        deleted: false,
     }
 }
 

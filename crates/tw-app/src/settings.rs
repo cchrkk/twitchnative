@@ -34,6 +34,21 @@ pub struct Settings {
     pub resume_vods: bool,
     /// Keep the video playing in a mini player when leaving the player (BACK) to browse.
     pub pip_enabled: bool,
+    /// Mini player corner: 0 bottom-right, 1 bottom-left, 2 top-right, 3 top-left.
+    pub pip_corner: u8,
+    /// Mini player size: 0 small (320), 1 medium (480), 2 large (640).
+    pub pip_size: u8,
+    /// Show a live video preview on the focused channel card while browsing.
+    pub preview_on_focus: bool,
+    /// Play the preview's audio (otherwise the preview is muted).
+    pub preview_audio: bool,
+    /// Show a toast when a followed channel goes live (while the app is open).
+    pub notify_followed: bool,
+    /// Home shelves shown.
+    pub home_followed: bool,
+    pub home_live: bool,
+    pub home_categories: bool,
+    pub home_continue: bool,
     /// Open the chat beside the video when the player starts.
     pub chat_enabled: bool,
     /// Chat over the video (true) or beside it, shrinking the picture (false).
@@ -44,10 +59,22 @@ pub struct Settings {
     pub chat_right: bool,
     /// Chat panel at the top (true) or bottom (false) of its side.
     pub chat_top: bool,
-    /// Chat text / width size: 0 small, 1 medium, 2 large.
+    /// Legacy chat width preset (still used as migration fallback for `chat_width_pct`).
     pub chat_size: u8,
-    /// Chat panel height: 0 full, 1 75 %, 2 55 %, 3 40 %.
+    /// Legacy chat panel height preset (migration fallback for `chat_height_pct`).
     pub chat_height: u8,
+    /// Chat panel width percent of the screen (15..=50). 0 in an old file means derive.
+    pub chat_width_pct: u8,
+    /// Chat panel height percent of the screen (35..=100). 0 in an old file means derive.
+    pub chat_height_pct: u8,
+    /// Chat font size: 0 small (21), 1 medium (25), 2 large (29), 3 XL (33).
+    pub chat_font_size: u8,
+    /// Chat emote size: 0 small (24), 1 medium (32), 2 large (40).
+    pub chat_emote_size: u8,
+    /// Deleted/moderated messages stay in grey instead of disappearing.
+    pub chat_deleted_grey: bool,
+    /// Hide messages from moderators / broadcaster.
+    pub chat_hide_moderated: bool,
     /// Chat panel background (`dark`, `black`, `accent`, `blue`, `green`, `red`).
     pub chat_bg: String,
     /// Chat panel background opacity (0..=100).
@@ -58,6 +85,8 @@ pub struct Settings {
     pub chat_badges: bool,
     /// Show emote pictures in chat.
     pub chat_emotes: bool,
+    /// Switch to the raiding channel automatically when a raid arrives.
+    pub raid_follow: bool,
     /// Sidebar entries shown (all eight by default).
     pub sidebar_account: bool,
     pub sidebar_search: bool,
@@ -69,8 +98,46 @@ pub struct Settings {
     pub sidebar_settings: bool,
     /// Favorites shows only channels live now.
     pub favorites_only_live: bool,
+    /// Remote colour buttons in the player (action names from [`REMOTE_ACTIONS`]).
+    pub color_red: String,
+    pub color_green: String,
+    pub color_yellow: String,
+    pub color_blue: String,
+    /// Left/Right on a live stream switch to the previous/next channel.
+    pub channel_switch: bool,
     /// Recent search queries, newest first.
     pub search_history: Vec<String>,
+}
+
+/// Actions a remote colour button can perform in the player.
+pub const REMOTE_ACTIONS: [&str; 11] = [
+    "none",
+    "chat",
+    "chat side",
+    "chat layout",
+    "chat settings",
+    "pause chat",
+    "write",
+    "play pause",
+    "quality",
+    "pip",
+    "reload",
+];
+
+pub fn remote_action_title(a: &str) -> &'static str {
+    match a {
+        "chat" => "Toggle chat",
+        "chat side" => "Move chat side",
+        "chat layout" => "Cycle chat layout",
+        "chat settings" => "Chat settings",
+        "pause chat" => "Pause chat",
+        "write" => "Write in chat",
+        "play pause" => "Play / Pause",
+        "quality" => "Quality",
+        "pip" => "Picture-in-picture",
+        "reload" => "Reload",
+        _ => "None",
+    }
 }
 
 /// Chat background choices, in Settings cycle order.
@@ -180,6 +247,15 @@ impl Default for Settings {
             ads_notice: true,
             resume_vods: true,
             pip_enabled: true,
+            pip_corner: 0,
+            pip_size: 0,
+            preview_on_focus: true,
+            preview_audio: false,
+            notify_followed: true,
+            home_followed: true,
+            home_live: true,
+            home_categories: true,
+            home_continue: true,
             chat_enabled: true,
             chat_overlay: true,
             chat_ticker: false,
@@ -187,11 +263,18 @@ impl Default for Settings {
             chat_top: false,
             chat_size: 1,
             chat_height: 0,
+            chat_width_pct: 23,
+            chat_height_pct: 100,
+            chat_font_size: 1,
+            chat_emote_size: 1,
+            chat_deleted_grey: true,
+            chat_hide_moderated: false,
             chat_bg: "dark".into(),
             chat_opacity: 75,
             chat_timestamps: false,
             chat_badges: true,
             chat_emotes: true,
+            raid_follow: true,
             sidebar_account: true,
             sidebar_search: true,
             sidebar_home: true,
@@ -201,6 +284,11 @@ impl Default for Settings {
             sidebar_browse: true,
             sidebar_settings: true,
             favorites_only_live: false,
+            color_red: "chat".into(),
+            color_green: "chat side".into(),
+            color_yellow: "chat layout".into(),
+            color_blue: "chat settings".into(),
+            channel_switch: true,
             search_history: Vec::new(),
         }
     }
@@ -208,7 +296,17 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Settings {
-        let mut s: Settings = crate::paths::read_json(FILE_NAME).unwrap_or_default();
+        let raw: Option<serde_json::Value> = crate::paths::read_json(FILE_NAME);
+        let has_width = raw.as_ref().is_some_and(|v| v.get("chat_width_pct").is_some());
+        let has_height = raw.as_ref().is_some_and(|v| v.get("chat_height_pct").is_some());
+        let mut s: Settings = raw.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        // Files from before the continuous chat sizes: migrate their presets once.
+        if !has_width {
+            s.chat_width_pct = 0;
+        }
+        if !has_height {
+            s.chat_height_pct = 0;
+        }
         s.sanitize();
         s
     }
@@ -243,7 +341,29 @@ impl Settings {
         }
         self.chat_size = self.chat_size.min(2);
         self.chat_height = self.chat_height.min((CHAT_HEIGHTS.len() - 1) as u8);
+        // Old files have no continuous size: derive the percentages from the old presets once.
+        if self.chat_width_pct == 0 {
+            self.chat_width_pct = match self.chat_size {
+                0 => 18,
+                2 => 29,
+                _ => 23,
+            };
+        }
+        if self.chat_height_pct == 0 {
+            self.chat_height_pct = (CHAT_HEIGHTS[self.chat_height as usize] * 100.0).round() as u8;
+        }
+        self.chat_width_pct = self.chat_width_pct.clamp(15, 50);
+        self.chat_height_pct = self.chat_height_pct.clamp(35, 100);
+        self.chat_font_size = self.chat_font_size.min(3);
+        self.chat_emote_size = self.chat_emote_size.min(2);
         self.chat_opacity = self.chat_opacity.min(100);
+        self.pip_corner = self.pip_corner.min(3);
+        self.pip_size = self.pip_size.min(2);
+        for c in [&mut self.color_red, &mut self.color_green, &mut self.color_yellow, &mut self.color_blue] {
+            if !REMOTE_ACTIONS.contains(&c.as_str()) {
+                *c = "none".into();
+            }
+        }
         // At least one content section has to stay in the sidebar, or the app would have no page.
         if !(self.sidebar_home || self.sidebar_following || self.sidebar_favorites || self.sidebar_history || self.sidebar_browse) {
             self.sidebar_home = true;
@@ -256,13 +376,25 @@ impl Settings {
     }
 
     pub fn chat_panel_height(&self) -> f32 {
-        CHAT_HEIGHTS[self.chat_height.min((CHAT_HEIGHTS.len() - 1) as u8) as usize]
+        self.chat_height_pct as f32 / 100.0
+    }
+
+    pub fn chat_width_px(&self) -> f32 {
+        (1920.0 * self.chat_width_pct as f32 / 100.0).round()
+    }
+
+    pub fn chat_font_px(&self) -> i32 {
+        [21, 25, 29, 33][self.chat_font_size.min(3) as usize]
+    }
+
+    pub fn chat_emote_px(&self) -> f32 {
+        [24.0, 32.0, 40.0][self.chat_emote_size.min(2) as usize]
     }
 
     pub fn chat_columns(&self) -> usize {
-        match self.chat_size {
+        match self.chat_font_size.min(3) {
             0 => 1,
-            2 => 3,
+            3 => 3,
             _ => 2,
         }
     }

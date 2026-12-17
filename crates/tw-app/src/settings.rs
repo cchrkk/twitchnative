@@ -58,6 +58,8 @@ pub struct Settings {
     pub chat_badges: bool,
     /// Show emote pictures in chat.
     pub chat_emotes: bool,
+    /// Switch to the raiding channel automatically when a raid arrives.
+    pub raid_follow: bool,
     /// Sidebar entries shown (all eight by default).
     pub sidebar_account: bool,
     pub sidebar_search: bool,
@@ -192,6 +194,7 @@ impl Default for Settings {
             chat_timestamps: false,
             chat_badges: true,
             chat_emotes: true,
+            raid_follow: true,
             sidebar_account: true,
             sidebar_search: true,
             sidebar_home: true,

@@ -34,6 +34,7 @@ enum Act {
     OpenMenu(MenuKind),
     Quality(Option<u32>),
     Chat(bool),
+    TogglePauseChat,
     WriteChat,
     OpenChatOptions,
     TogglePip,
@@ -170,6 +171,7 @@ impl MenuScreen {
                 v.push(row_val("Quality", pv.quality.clone(), Act::OpenMenu(MenuKind::Quality)));
                 if pv.chat_available {
                     v.push(row_val("Chat", crate::i18n::tr(if cx.views.store.chat.open { "On" } else { "Off" }), Act::Chat(!cx.views.store.chat.open)));
+                    v.push(row_val("Pause chat", crate::i18n::tr(if cx.views.store.chat.paused { "On" } else { "Off" }), Act::TogglePauseChat));
                     v.push(row("Chat settings", Act::OpenChatOptions));
                 }
                 if pv.chat_available && pv.live && cx.views.store.chat.open && cx.views.store.signed_in {
@@ -271,6 +273,10 @@ impl MenuScreen {
                     fx.push(Fx::App(AppFx::ToggleChat));
                 }
                 dismiss(fx, self.entry);
+            }
+            Act::TogglePauseChat => {
+                // Stay in the menu so the On/Off value updates in place.
+                fx.push(Fx::App(AppFx::ToggleChatPause));
             }
             Act::WriteChat => {
                 fx.push(Fx::Nav(NavOp::Replace(Arg::ChatInput)));

@@ -101,8 +101,8 @@ fn ticker_entry_key(entry: &ChatEntry) -> String {
     }
 }
 
-fn ticker_item(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure) -> TickerItem {
-    let pe = prepare_entry(entry, s, m, 1.0e9);
+fn ticker_item(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure, own: &str) -> TickerItem {
+    let pe = prepare_entry(entry, s, m, 1.0e9, own);
     let mut pieces = Vec::new();
     let mut x = 0.0f32;
     for pp in pe.pieces {
@@ -118,7 +118,7 @@ fn ticker_item(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Me
     TickerItem { width: x, x: 0.0, pieces }
 }
 
-fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Settings, m: &dyn plx_machine::machine::Measure) {
+fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Settings, m: &dyn plx_machine::machine::Measure, own: &str) {
     let sig = 1
         + ((s.chat_size.min(2) as u64) << 1)
         + ((s.chat_timestamps as u64) << 4)
@@ -145,7 +145,7 @@ fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Setti
         match entries.iter().rposition(|e| ticker_entry_key(e) == cache.last_key) {
             Some(idx) => {
                 for e in &entries[idx + 1..] {
-                    let mut it = ticker_item(e, s, m);
+                    let mut it = ticker_item(e, s, m, own);
                     let tail = cache.items.back().map(|b| b.x + b.width).unwrap_or(0.0);
                     it.x = if cache.items.is_empty() { 1920.0 } else { 1920.0_f32.max(tail + TICKER_GAP) };
                     cache.items.push_back(it);
@@ -168,7 +168,7 @@ fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Setti
         let mut picks: Vec<TickerItem> = Vec::new();
         let mut total = 0.0f32;
         for i in (0..entries.len()).rev() {
-            let it = ticker_item(&entries[i], s, m);
+            let it = ticker_item(&entries[i], s, m, own);
             if !picks.is_empty() && (picks.len() >= TICKER_RECENT_N || total + it.width + TICKER_GAP > TICKER_RECENT_W) {
                 break;
             }
@@ -218,6 +218,10 @@ pub struct PlayerScreen {
     /// Set when BACK handed the playback to the mini player; Unmount must not stop it then.
     minimized: std::cell::Cell<bool>,
     ticker: std::cell::RefCell<TickerCache>,
+    /// Auto-refresh for live streams: attempts used since playback last worked,
+    /// and when the current dead phase was first seen (ms).
+    live_retries: std::cell::Cell<u8>,
+    live_retry_at: std::cell::Cell<u32>,
     chatopts_focus: std::cell::Cell<usize>,
     chatopts_prev: std::cell::Cell<bool>,
 }
@@ -244,6 +248,8 @@ impl PlayerScreen {
             last_phase: std::cell::Cell::new(0),
             minimized: std::cell::Cell::new(false),
             ticker: std::cell::RefCell::new(TickerCache::default()),
+            live_retries: std::cell::Cell::new(0),
+            live_retry_at: std::cell::Cell::new(0),
             chatopts_focus: std::cell::Cell::new(0),
             chatopts_prev: std::cell::Cell::new(false),
         }
@@ -322,6 +328,32 @@ impl Machine<TwHost> for PlayerScreen {
                 // Show the error / end overlay at once when playback fails or ends.
                 if changed {
                     fx.invalidate(plx_machine::present::Provenance::Lifecycle);
+                }
+                // Auto-refresh a live stream that stopped or failed: restart the
+                // same playback (the current target, which a raid may have changed)
+                // a few times, a few seconds apart, until it plays again or the
+                // attempts run out. Successful playback resets the counter.
+                if matches!(v.phase, Phase::Playing) {
+                    self.live_retries.set(0);
+                }
+                let dead = matches!(v.phase, Phase::Failed(_) | Phase::Ended);
+                if dead && changed {
+                    self.live_retry_at.set(now);
+                }
+                if dead && self.live_retries.get() < 3 {
+                    // Keep ticks coming so the retry below can fire on time.
+                    ui::animating();
+                }
+                if dead
+                    && matches!(self.arg.kind, crate::store::PlayKind::Live)
+                    && self.live_retries.get() < 3
+                    && now.wrapping_sub(self.live_retry_at.get()) >= 3000
+                {
+                    self.live_retries.set(self.live_retries.get() + 1);
+                    self.live_retry_at.set(now);
+                    let arg = v.target.clone().unwrap_or_else(|| self.arg.clone());
+                    fx.push(Fx::App(AppFx::StartPlay(arg)));
+                    ui::animating();
                 }
                 // While the HUD is up keep frames coming so the progress bar and the HUD's
                 // auto-hide update; chat messages ask for their own frames from the chat thread,
@@ -599,6 +631,8 @@ struct PreparedEntry {
     pieces: Vec<PlacedPiece>,
     height: f32,
     gap: f32,
+    /// The message mentions the signed-in viewer (@name): drawn with an accent bar.
+    highlight: bool,
 }
 
 fn text_tokens(text: &str, color: [f32; 4], bold: bool, size: i32) -> Vec<Piece> {
@@ -636,13 +670,14 @@ fn piece_width(m: &dyn plx_machine::machine::Measure, p: &Piece) -> f32 {
     }
 }
 
-fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure, max_w: f32) -> PreparedEntry {
+fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure, max_w: f32, own: &str) -> PreparedEntry {
     let (size, line_h) = match s.chat_size {
         0 => (21, 27.0),
         2 => (29, 38.0),
         _ => (25, 33.0),
     };
     let mut toks: Vec<(Piece, f32)> = Vec::new();
+    let mut highlight = false;
     match entry {
         ChatEntry::Info(text) => {
             for p in text_tokens(text, [1.0, 0.85, 0.45, 1.0], false, size) {
@@ -650,6 +685,14 @@ fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::
             }
         }
         ChatEntry::Msg { name, color, badges, parts, ts_ms, action, notice, .. } => {
+            // A message mentioning the signed-in viewer gets the accent treatment.
+            if !own.is_empty() && !*notice && !*action {
+                let needle = format!("@{}", own.to_lowercase());
+                highlight = parts.iter().any(|p| match p {
+                    tw_core::chatmsg::Segment::Text(t) | tw_core::chatmsg::Segment::Highlight(t) | tw_core::chatmsg::Segment::Link(t) => t.to_lowercase().contains(&needle),
+                    tw_core::chatmsg::Segment::Emote(_) => false,
+                });
+            }
             if s.chat_timestamps {
                 toks.push((Piece::Text { s: format!("{} ", fmt_time_local(*ts_ms)), color: [1.0, 1.0, 1.0, 0.40], bold: false, size: size - 4 }, 0.0));
             }
@@ -661,7 +704,7 @@ fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::
                         }
                     }
                 }
-                let name_color = [color[0], color[1], color[2], 1.0];
+                let name_color = if highlight { ui::accent() } else { [color[0], color[1], color[2], 1.0] };
                 toks.push((Piece::Text { s: format!("{name}{}", if *action { " " } else { ": " }), color: name_color, bold: true, size }, 0.0));
             }
             let body_color = if *notice { [1.0, 0.84, 0.42, 1.0] } else if *action { [color[0], color[1], color[2], 0.95] } else { [0.94, 0.94, 0.96, 0.96] };
@@ -771,7 +814,7 @@ fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::
     }
     // A space token at a line start looks odd; harmless.
     let height = y + line_h + 4.0;
-    PreparedEntry { pieces, height, gap: 6.0 }
+    PreparedEntry { pieces, height, gap: 6.0, highlight }
 }
 
 impl PlayerScreen {
@@ -786,7 +829,8 @@ impl PlayerScreen {
         ui::fill(p, Rect::new(0.0, bar.y, 1920.0, 1.5), 0.0, [1.0, 1.0, 1.0, 0.18]);
         let now = cx.views.now_ms;
         let mut cache = self.ticker.borrow_mut();
-        ticker_sync(&mut cache, chat, s, m);
+        let own = cx.views.store.account.clone().unwrap_or_default();
+        ticker_sync(&mut cache, chat, s, m, &own);
         let dt = if cache.last_ms == 0 { 0.0 } else { now.wrapping_sub(cache.last_ms).min(100) as f32 / 1000.0 };
         cache.last_ms = now;
         if dt > 0.0 {
@@ -858,7 +902,9 @@ impl PlayerScreen {
         p.rring(panel, rad, 1.4, [1.0, 1.0, 1.0, 0.14]);
         // Header.
         ui::text_raw(p, "Chat", panel.x + 18.0, panel.y + 18.0, 30, [1.0, 1.0, 1.0, 1.0], ui::ALIGN_LEFT, true);
-        if !chat.status.is_empty() {
+        if chat.paused {
+            ui::text_raw(p, crate::i18n::tr("Paused"), panel.x + panel.w - 18.0, panel.y + 24.0, 20, [1.0, 0.84, 0.25, 1.0], ui::ALIGN_RIGHT, false);
+        } else if !chat.status.is_empty() {
             let st = crate::i18n::tr(&chat.status);
             ui::text_raw(p, st, panel.x + panel.w - 18.0, panel.y + 24.0, 20, [1.0, 1.0, 1.0, 0.45], ui::ALIGN_RIGHT, false);
         }
@@ -868,11 +914,12 @@ impl PlayerScreen {
         let input = chat_input_rect(panel);
         let area = Rect::new(panel.x + 14.0, panel.y + 70.0, panel.w - 28.0, (panel.h - 70.0 - 86.0).max(60.0));
         let max_w = area.w - 6.0;
+        let own = cx.views.store.account.clone().unwrap_or_default();
         // Lay out from the newest message back until the panel is full.
         let mut prepared: Vec<PreparedEntry> = Vec::new();
         let mut total = 0.0;
         for e in chat.entries.iter().rev().take(80) {
-            let pe = prepare_entry(e, s, m, max_w);
+            let pe = prepare_entry(e, s, m, max_w, &own);
             let need = pe.height + pe.gap;
             if total + need > area.h && !prepared.is_empty() {
                 break;
@@ -882,6 +929,12 @@ impl PlayerScreen {
         }
         let mut y = area.y + (area.h - total).max(0.0);
         for pe in prepared.iter().rev() {
+            if pe.highlight {
+                // Mention of the signed-in viewer: accent bar on the left edge.
+                let mut acc = ui::accent();
+                acc[3] = 0.9;
+                ui::fill(p, Rect::new(area.x - 9.0, y + 2.0, 4.0, (pe.height - 6.0).max(6.0)), 2.0, acc);
+            }
             for pp in &pe.pieces {
                 let px = area.x + pp.x;
                 let py = y + pp.y;
@@ -1195,7 +1248,7 @@ mod tests {
             notice: false,
         };
         let max_w = 150.0;
-        let pe = prepare_entry(&entry, &s, &Fixed, max_w);
+        let pe = prepare_entry(&entry, &s, &Fixed, max_w, "");
         assert!(pe.pieces.len() > 3, "long word must be split into several pieces");
         for p in &pe.pieces {
             assert!(p.w <= max_w + 0.01, "piece wider than the panel: {}", p.w);
@@ -1220,7 +1273,7 @@ mod tests {
             notice: false,
         };
         let max_w = 150.0;
-        let pe = prepare_entry(&entry, &s, &Fixed, max_w);
+        let pe = prepare_entry(&entry, &s, &Fixed, max_w, "");
         for p in &pe.pieces {
             assert!(p.x + p.w <= max_w + 0.01, "piece runs past the panel edge: {} + {}", p.x, p.w);
         }
@@ -1258,18 +1311,18 @@ mod tests {
             chat.push(msg(i));
         }
         let mut cache = TickerCache::default();
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         let n = cache.items.len();
         let first_x = cache.items.front().unwrap().x;
         assert!(n >= 2, "ticker should start with the recent messages queued");
 
         chat.push(msg(260));
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         assert_eq!(cache.items.len(), n + 1, "the new message must append, not reset the ticker");
         assert_eq!(cache.items.front().unwrap().x, first_x, "queued messages must not jump position");
 
         chat.push(msg(261));
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         assert_eq!(cache.items.len(), n + 2);
         assert_eq!(cache.items.front().unwrap().x, first_x);
     }
@@ -1291,7 +1344,7 @@ mod tests {
         let mut chat = crate::store::ChatView::default();
         chat.push(msg(1));
         let mut cache = TickerCache::default();
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         assert_eq!(ticker_speed(&cache.items), TICKER_SPEED, "no backlog: base speed");
 
         // One message on screen, one far beyond the right edge (busy-chat backlog).
@@ -1302,9 +1355,31 @@ mod tests {
         assert!(fast <= TICKER_MAX_SPEED);
 
         chat.push(msg(2));
-        ticker_sync(&mut cache, &chat, &s, &Fixed);
+        ticker_sync(&mut cache, &chat, &s, &Fixed, "");
         assert_eq!(cache.items.front().unwrap().x, 1000.0, "the visible message must stay");
         assert_eq!(cache.items.len(), 3, "nothing is dropped: the new message queues behind");
         assert_eq!(cache.items.back().unwrap().x, 6000.0 + 500.0 + TICKER_GAP);
+    }
+
+    #[test]
+    fn a_message_mentioning_me_is_highlighted() {
+        let s = Settings::default();
+        let mk = |text: &str| ChatEntry::Msg {
+            id: "1".into(),
+            login: "someone".into(),
+            name: "someone".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text(text.into())],
+            ts_ms: 0,
+            action: false,
+            notice: false,
+        };
+        let pe = prepare_entry(&mk("hey @Viewer look at this"), &s, &Fixed, 400.0, "viewer");
+        assert!(pe.highlight, "@mention of the signed-in viewer must highlight");
+        let pe = prepare_entry(&mk("hey @someone else"), &s, &Fixed, 400.0, "viewer");
+        assert!(!pe.highlight, "mentions of others must not highlight");
+        let pe = prepare_entry(&mk("hey @Viewer"), &s, &Fixed, 400.0, "");
+        assert!(!pe.highlight, "signed out: nothing to highlight");
     }
 }

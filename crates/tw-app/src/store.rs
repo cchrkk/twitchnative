@@ -106,6 +106,71 @@ pub enum PlayKind {
     Clip,
 }
 
+/// A string value for `key` in a raw launch-parameters JSON payload, without a
+/// full JSON parse (the payload is the system launch envelope around `parameters`).
+fn launch_str_param<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let at = raw.find(&pat)? + pat.len();
+    let rest = raw[at..].trim_start().strip_prefix(':')?.trim_start();
+    let inner = rest.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    Some(&inner[..end])
+}
+
+/// A numeric value for `key` (quoted or bare) in a raw launch-parameters payload.
+fn launch_num_param(raw: &str, key: &str) -> Option<String> {
+    if let Some(v) = launch_str_param(raw, key) {
+        return (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.to_string());
+    }
+    let pat = format!("\"{key}\"");
+    let at = raw.find(&pat)? + pat.len();
+    let rest = raw[at..].trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
+/// Deep link from launch parameters: `{"channel":"lirik"}` (or `stream`/`login`)
+/// opens that live channel, `{"vod":1199379108}` (or `vodId`) opens that VOD.
+pub fn launch_play_arg(raw: &str) -> Option<PlayArg> {
+    for key in ["channel", "stream", "login"] {
+        if let Some(login) = launch_str_param(raw, key) {
+            let login = login.trim().to_lowercase();
+            if !login.is_empty()
+                && login.len() <= 25
+                && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Some(PlayArg {
+                    kind: PlayKind::Live,
+                    id: login.clone(),
+                    channel: login.clone(),
+                    channel_name: login,
+                    title: String::new(),
+                    game: String::new(),
+                    avatar: String::new(),
+                    thumb: String::new(),
+                    duration_s: 0,
+                });
+            }
+        }
+    }
+    for key in ["vod", "vodId", "vod_id", "videoId"] {
+        if let Some(id) = launch_num_param(raw, key) {
+            return Some(PlayArg {
+                kind: PlayKind::Vod,
+                id,
+                channel: String::new(),
+                channel_name: String::new(),
+                title: String::new(),
+                game: String::new(),
+                avatar: String::new(),
+                thumb: String::new(),
+                duration_s: 0,
+            });
+        }
+    }
+    None
+}
+
 impl Card {
     pub fn play_arg(&self) -> Option<PlayArg> {
         match &self.target {
@@ -281,6 +346,34 @@ pub struct ChatView {
     pub read_only: bool,
     /// Message being composed in the chat input bar / keyboard overlay.
     pub draft: String,
+    /// Chat paused from the player options: incoming messages are dropped (not
+    /// queued) until resumed, like S0undTV's pause chat.
+    pub paused: bool,
+}
+
+/// The raiding channel's login from a raid notice entry ("420 raiders from
+/// viewer10 have joined!"), if this entry is one.
+pub fn raid_target_login(entry: &ChatEntry) -> Option<String> {
+    let ChatEntry::Msg { notice, parts, .. } = entry else { return None };
+    if !notice {
+        return None;
+    }
+    let mut text = String::new();
+    for p in parts {
+        match p {
+            tw_core::chatmsg::Segment::Text(t) | tw_core::chatmsg::Segment::Highlight(t) | tw_core::chatmsg::Segment::Link(t) => text.push_str(t),
+            tw_core::chatmsg::Segment::Emote(e) => text.push_str(&e.name),
+        }
+    }
+    let from = text.find("raiders from ")? + "raiders from ".len();
+    let rest = &text[from..];
+    let end = rest.find(" have joined")?;
+    let login = rest[..end].trim().to_lowercase();
+    if !login.is_empty() && login.len() <= 25 && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some(login)
+    } else {
+        None
+    }
 }
 
 impl ChatView {
@@ -752,5 +845,53 @@ mod tests {
         assert_ne!(f.cards[0].elem, f.cards[1].elem);
         assert_eq!(f.cards[0].progress, Some(50));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_params_open_a_channel_or_vod() {
+        let live = launch_play_arg(r#"{"event":"launch","parameters":{"channel":"Lirik"}}"#).unwrap();
+        assert_eq!(live.kind, PlayKind::Live);
+        assert_eq!(live.channel, "lirik");
+
+        let vod = launch_play_arg(r#"{"parameters":{"vodId":1199379108}}"#).unwrap();
+        assert_eq!(vod.kind, PlayKind::Vod);
+        assert_eq!(vod.id, "1199379108");
+
+        let vod2 = launch_play_arg(r#"{"parameters":{"vod":"42"}}"#).unwrap();
+        assert_eq!(vod2.id, "42");
+
+        assert!(launch_play_arg(r#"{"event":"launch","parameters":{}}"#).is_none());
+        assert!(launch_play_arg(r#"{"parameters":{"channel":"not a login!"}}"#).is_none());
+        assert!(launch_play_arg("").is_none());
+    }
+
+    #[test]
+    fn raid_notice_gives_the_target_login() {
+        let raid = ChatEntry::Msg {
+            id: "1".into(),
+            login: "viewer10".into(),
+            name: "viewer10".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text("420 raiders from Viewer10 have joined!".into())],
+            ts_ms: 0,
+            action: false,
+            notice: true,
+        };
+        assert_eq!(raid_target_login(&raid).as_deref(), Some("viewer10"));
+
+        let plain = ChatEntry::Msg {
+            id: "1".into(),
+            login: "viewer10".into(),
+            name: "viewer10".into(),
+            color: [1.0, 1.0, 1.0],
+            badges: Vec::new(),
+            parts: vec![tw_core::chatmsg::Segment::Text("420 raiders from Viewer10 have joined!".into())],
+            ts_ms: 0,
+            action: false,
+            notice: false,
+        };
+        assert_eq!(raid_target_login(&plain), None, "only notices can be raids");
+        assert_eq!(raid_target_login(&ChatEntry::Info("x".into())), None);
     }
 }

@@ -492,9 +492,24 @@ impl VList {
     }
 }
 
+/// The channel login a card belongs to, when it has one.
+pub fn card_login(c: &Card) -> Option<&str> {
+    match &c.target {
+        crate::store::Target::Live { login, .. } | crate::store::Target::Channel { login, .. } => Some(login),
+        crate::store::Target::Vod { channel, .. } | crate::store::Target::Clip { channel, .. } => Some(channel),
+        crate::store::Target::Category { .. } => None,
+    }
+}
+
+/// Whether the card's channel is in the viewer's favorites (gold star on the card).
+pub fn card_favorite(c: &Card, favorites: &[crate::store::Favorite]) -> bool {
+    card_login(c).is_some_and(|l| favorites.iter().any(|f| f.login.eq_ignore_ascii_case(l)))
+}
+
 /// Cards of a feed for plx's Grid / Stack.
 pub struct CardsSrc<'a> {
     pub cards: &'a [Card],
+    pub favorites: &'a [crate::store::Favorite],
 }
 
 impl CardSource<TwHost> for CardsSrc<'_> {
@@ -557,6 +572,10 @@ impl CardSource<TwHost> for CardsSrc<'_> {
             text_cut(p, m, &c.detail, x, y + 62.0, w0, 19, DIM, ALIGN_LEFT, false);
         }
         self.badge(p, i, tile);
+        if card_favorite(c, self.favorites) {
+            // Gold star, top-left: this channel is a favorite.
+            icon::draw(p, icon::Kind::Star, Rect::new(r.x + 10.0, r.y + 10.0, 30.0, 30.0), [1.0, 0.84, 0.25, 1.0], true);
+        }
     }
 }
 

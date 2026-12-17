@@ -126,6 +126,8 @@ pub enum AppFx {
     SeekTo(f64),
     SetQuality(Option<u32>),
     ToggleChat,
+    /// Freeze the chat: incoming messages are dropped until resumed.
+    ToggleChatPause,
     SetSleep(u32),
     ReloadPlay,
     ClearHistory,
@@ -238,7 +240,16 @@ impl Mounter<TwHost> for Mount {
             _ => EntryId(0),
         };
         match arg {
-            Arg::Root => Box::new(crate::screens::browse::BrowseScreen::new(entry, cx)),
+            Arg::Root => {
+                // Cold-launch deep link ({"channel":"lirik"} / {"vod":123}): open
+                // that stream/VOD straight away instead of the home page.
+                for raw in plx_platform::tv::launch::take_all() {
+                    if let Some(arg) = crate::store::launch_play_arg(&raw) {
+                        return Box::new(crate::screens::player::PlayerScreen::new(entry, arg));
+                    }
+                }
+                Box::new(crate::screens::browse::BrowseScreen::new(entry, cx))
+            }
             Arg::Feed(k) => Box::new(crate::screens::feed::FeedScreen::new(entry, k.clone())),
             Arg::Search => Box::new(crate::screens::search::SearchScreen::new(entry)),
             Arg::Player(a) => Box::new(crate::screens::player::PlayerScreen::new(entry, a.clone())),
@@ -313,6 +324,9 @@ pub struct AppRig {
     chat: Option<ChatHandle>,
     /// Playback was minimized into the mini player (BACK from the player with PiP enabled).
     pip: bool,
+    /// Screen that started the current playback (worker replies go there); reused
+    /// to restart playback on a raid switch from the rig's own tick.
+    play_from: Option<MachineId>,
 }
 
 /// Builds the player for this platform. TV: luna-service + the local HLS proxy + the media service.
@@ -399,6 +413,7 @@ impl AppRig {
             play_gen: 0,
             chat: None,
             pip: false,
+            play_from: None,
         }
     }
 
@@ -493,6 +508,12 @@ impl AppRig {
         }
         self.store.chat.version = self.store.chat.version.wrapping_add(1);
         crate::ui::CHAT_OPEN.store(open as i32, Ordering::Relaxed);
+        crate::ui::animating();
+    }
+
+    fn toggle_chat_pause(&mut self) {
+        self.store.chat.paused = !self.store.chat.paused;
+        self.store.chat.version = self.store.chat.version.wrapping_add(1);
         crate::ui::animating();
     }
 
@@ -951,10 +972,36 @@ impl AppRig {
                 match ev {
                     chat::Inbound::Status(s) => self.store.chat.status = s.to_string(),
                     chat::Inbound::Entry(e) => {
+                        // Paused chat drops incoming messages outright (they are not
+                        // queued for later), until the viewer resumes it.
+                        if self.store.chat.paused {
+                            continue;
+                        }
+                        let raid = if self.store.settings.raid_follow { crate::store::raid_target_login(&e) } else { None };
                         if !self.store.chat.open {
                             self.store.chat.unread = self.store.chat.unread.saturating_add(1);
                         }
                         self.store.chat.push(e);
+                        // Follow the raid: switch playback to the raiding channel.
+                        if let Some(login) = raid {
+                            let current = self.playback.as_ref().map(|pb| (pb.arg.kind, pb.arg.channel.to_lowercase()));
+                            if let (Some((PlayKind::Live, cur)), Some(from)) = (current, self.play_from) {
+                                if cur != login {
+                                    self.store.toast(crate::i18n::trf("Raid from {}", &[&login]), self.now_ms);
+                                    self.start_play(from, PlayArg {
+                                        kind: PlayKind::Live,
+                                        id: login.clone(),
+                                        channel: login.clone(),
+                                        channel_name: login,
+                                        title: String::new(),
+                                        game: String::new(),
+                                        avatar: String::new(),
+                                        thumb: String::new(),
+                                        duration_s: 0,
+                                    });
+                                }
+                            }
+                        }
                     }
                     chat::Inbound::Clear(id) => {
                         if let Some(login) = id.strip_prefix("user:") {
@@ -1011,6 +1058,12 @@ impl AppRig {
                                 let cont = self.store.continue_cards();
                                 if !cont.is_empty() {
                                     data.shelves.insert(0, (crate::i18n::tr("Continue watching").to_string(), cont));
+                                }
+                            }
+                            if key == FeedKey::Section(Section::Following) {
+                                // Favorite channels first in every Following row (stable).
+                                for shelf in data.shelves.iter_mut() {
+                                    shelf.1.sort_by_key(|c| !crate::ui::card_favorite(c, &self.store.favorites));
                                 }
                             }
                             self.store.apply_feed(&key, data);
@@ -1314,7 +1367,10 @@ impl Rig<TwHost> for AppRig {
                 self.store.feeds.remove(&FeedKey::Section(Section::Favorites));
                 out.invalidate(plx_machine::present::Provenance::Input);
             }
-            AppFx::StartPlay(arg) => self.start_play(from, arg),
+            AppFx::StartPlay(arg) => {
+                self.play_from = Some(from);
+                self.start_play(from, arg)
+            }
             AppFx::StopPlay => self.stop_play(),
             AppFx::EnterPip => {
                 if self.playback.is_some() {
@@ -1346,6 +1402,7 @@ impl Rig<TwHost> for AppRig {
             }
             AppFx::SetQuality(q) => self.set_quality(q),
             AppFx::ToggleChat => self.toggle_chat(),
+            AppFx::ToggleChatPause => self.toggle_chat_pause(),
             AppFx::SetSleep(mins) => {
                 if mins == 0 {
                     self.store.sleep_until = None;

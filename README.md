@@ -41,7 +41,7 @@ Screenshots marked **TV** were captured from an LG OLED TV running the app; the 
 
 - **Home**: followed channels live (when signed in), the most watched live channels, and the top categories as 3:4 cover art; a *Continue watching* row for unfinished past broadcasts.
 - **Sidebar** (slides in with BACK or from the left edge): Account, Search, Home, Following, Favorites, History, Browse and Settings. Moving through sections switches them; the sidebar closes into the content. Any entry can be hidden in **Settings › Sidebar** (at least one content section stays visible); while a stream plays in PiP a **Now playing** row opens the player again.
-- **Following** (signed in): live followed channels first, then the offline ones.
+- **Following** (signed in): live followed channels first, then the offline ones. Favorite channels sort to the front of each row and carry a gold star on their cards everywhere.
 - **Browse**: the top Twitch categories as a portrait cover grid; a category opens its live channels.
 - **Channel page**: avatar, followers, live status, **Follow / Unfollow**, **Add / Remove Favorites**, **Share** (QR code), then the live stream, Featured Clips, Past broadcasts and clips.
 - **Favorites** (kept on the TV): live favorites first, all favorites below (portrait avatar cards with LIVE/Offline badges). Hold OK on a card to add/remove a favorite or open its channel; the card menu is also where you share or hide items from History.
@@ -54,7 +54,7 @@ Screenshots marked **TV** were captured from an LG OLED TV running the app; the 
 - HUD in SmartTube / ytnative style: channel avatar, LIVE badge, category, title, progress bar with muted markers (VODs), and focused pill controls — **Pause**, **Chat**, **Write** (signed in), **Quality** (Auto or each available variant, up to the quality ceiling), **Options** (quality, chat on/off, chat settings, write in chat, sleep timer, reload, PiP while browsing, category).
 - Quality picker for live, VODs and clips; D-pad and Magic Remote pointer clicks both work on the HUD.
 - **Picture-in-picture while browsing** (on by default; Settings › Playback or Player options): BACK from the player keeps the video and audio playing in a small 16:9 window in the bottom-right corner while you move through Home, Browse, Search, Settings and menus. The window has pause/play, expand and close buttons (pointer), and **Now playing** in the sidebar reopens it with the remote; starting another stream replaces it.
-- Sleep timer (30 / 60 / 90 min), reload, error and stream-ended overlays with OK to retry/replay.
+- Sleep timer (30 / 60 / 90 min), reload, error and stream-ended overlays with OK to retry/replay. Live streams that stop or fail auto-reload up to 3 times (3 s apart) until playback resumes.
 - Shortcuts: OK shows the HUD, Left / Right seek ±10 s on VODs and move between controls on the HUD, Up / Down toggle the HUD, BACK hides the HUD or (PiP enabled) minimizes the player; BACK at the root exits.
 
 **Live chat**
@@ -64,17 +64,18 @@ Screenshots marked **TV** were captured from an LG OLED TV running the app; the 
 - Three layouts, all previewed live:
   - **Over the video**: a semi-transparent panel over the side of the picture (SmartTwitchTV style).
   - **Beside the video**: the picture shrinks to 16:9 next to an opaque panel.
-  - **Single line at the bottom**: a one-line chat ticker across the bottom of the picture that scrolls from right to left, with emote pictures, badges, colours and timestamps; new messages join from the right edge.
+  - **Single line at the bottom**: a one-line chat ticker across the bottom of the picture that scrolls from right to left, with emote pictures, badges, colours and timestamps; new messages join from the right edge. In a busy chat the scroll speeds up with the backlog (up to ~950 px/s) so the bar never sits empty and no message is dropped.
 - Customization: left/right side, top/bottom anchor, panel height (Full / 75 % / 55 % / 40 %), size (Small / Medium / Large — panel width and text/emote size, ticker height), background colour (Dark / Black / Accent / Blue / Green / Red), background opacity, timestamps, badges and emotes. Side, vertical anchor and panel height apply to the panel layouts; the ticker always sits at the bottom and uses size, background, opacity, timestamps, badges and emotes.
 - **Live preview in Settings › Live chat**: a miniature video + chat preview updates on every change, showing layout, position, size, height, colour, opacity and the sample messages.
 - **Chat settings over the live player** (Player options › Chat settings): the same options in a panel on the opposite side of the chat, so you can change them while watching and see the real chat/picture update immediately; OK changes the focused row, Left / Right adjusts it, BACK closes the panel.
 - **Write in chat when signed in**: on live streams, move to the **Write** pill on the HUD (or open Player options, or click the chat input bar / ticker) to open an on-screen keyboard composer with letters, digits, punctuation, shift, backspace, clear and send; Enter/Send posts the message to Twitch and shows it locally. Read-only hints for guests and VOD replays; failed sends keep your draft and show a toast.
 - Unread chat pill when the chat is hidden and new messages arrive.
+- **Pause chat** (Player options): freezes the chat; messages arriving while paused are dropped until you resume. Messages mentioning you (`@yourname`, signed in) are highlighted with an accent bar and accent-coloured name. Raids switch playback to the raiding channel automatically (Settings › Live chat › Follow raids, on by default).
 
 **Account & settings**
 
 - **Sign in to Twitch** with the device-code flow (`www.twitch.tv/activate`, works with a phone QR scan). The token is kept only on the TV (`token.json` in the app's data folder). Follow/unfollow, the followed live row, followed channels and subscribers-only live streams use the signed-in account; the chat runs with your account when signed in.
-- **Settings** in the ytnative two-pane layout: Playback (quality ceiling 1080p/720p/480p/360p/160p, ads-skipped notice, resume past broadcasts, picture-in-picture while browsing), Interface (English / Italiano, accent colour, cards per row, titles under thumbnails, OLED black background, clock on pages, left-edge sidebar, start page, only-live-favorites), Sidebar (show/hide Account, Search, Home, Following, Favorites, History, Browse, Settings), Live chat (default on/off, layout over/beside/single-line ticker, horizontal and vertical position, size, panel height, background colour, opacity, timestamps, badges, emotes — with the live preview) and Account & about (sign in/out, version, clear search/watch history).
+- **Settings** in the ytnative two-pane layout: Playback (quality ceiling 1080p/720p/480p/360p/160p, ads-skipped notice, resume past broadcasts, picture-in-picture while browsing), Interface (English / Italiano, accent colour, cards per row, titles under thumbnails, OLED black background, clock on pages, left-edge sidebar, start page, only-live-favorites), Sidebar (show/hide Account, Search, Home, Following, Favorites, History, Browse, Settings), Live chat (default on/off, layout over/beside/single-line ticker, horizontal and vertical position, size, panel height, background colour, opacity, timestamps, badges, emotes, follow raids — with the live preview) and Account & about (sign in/out, version, clear search/watch history).
 - Everything persists in a JSON data folder: `settings.json`, `favorites.json`, `history.json`, `token.json`.
 
 **Platform**

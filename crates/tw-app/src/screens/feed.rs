@@ -97,7 +97,7 @@ impl StackPage<TwHost> for Rows {
     fn cards<'a>(&'a self, cx: &'a Cx<'_, TwHost>, k: usize) -> Option<CardsSrc<'a>> {
         let f = cx.views.store.feed(&self.key)?;
         let r = f.shelves.get(k)?;
-        Some(CardsSrc { cards: &f.cards[r.range.clone()] })
+        Some(CardsSrc { cards: &f.cards[r.range.clone()], favorites: &cx.views.store.favorites })
     }
     fn reveal_margin(&self, k: usize) -> f32 {
         if k == 0 {
@@ -181,7 +181,7 @@ impl FeedScreen {
     }
 
     fn src<'a>(&self, cx: &'a Cx<'_, TwHost>) -> CardsSrc<'a> {
-        CardsSrc { cards: self.feed(cx).map(|f| f.cards.as_slice()).unwrap_or(&[]) }
+        CardsSrc { cards: self.feed(cx).map(|f| f.cards.as_slice()).unwrap_or(&[]), favorites: &cx.views.store.favorites }
     }
 
     fn channel_login(&self) -> Option<&str> {

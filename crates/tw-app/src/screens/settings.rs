@@ -67,6 +67,7 @@ pub(crate) enum ToggleKey {
     ChatTimestamps,
     ChatBadges,
     ChatEmotes,
+    RaidFollow,
     Sidebar(SidebarSlot),
 }
 
@@ -113,6 +114,7 @@ pub(crate) fn toggle_get(s: &Settings, k: ToggleKey) -> bool {
         ToggleKey::ChatTimestamps => s.chat_timestamps,
         ToggleKey::ChatBadges => s.chat_badges,
         ToggleKey::ChatEmotes => s.chat_emotes,
+        ToggleKey::RaidFollow => s.raid_follow,
         ToggleKey::Sidebar(slot) => slot.get(s),
     }
 }
@@ -131,6 +133,7 @@ pub(crate) fn toggle_set(s: &mut Settings, k: ToggleKey, v: bool) {
         ToggleKey::ChatTimestamps => s.chat_timestamps = v,
         ToggleKey::ChatBadges => s.chat_badges = v,
         ToggleKey::ChatEmotes => s.chat_emotes = v,
+        ToggleKey::RaidFollow => s.raid_follow = v,
         ToggleKey::Sidebar(slot) => slot.set(s, v),
     }
 }
@@ -264,6 +267,7 @@ pub(crate) fn rows_for(page: SettingsPage, cx: &Cx<'_, TwHost>) -> Vec<Opt> {
             Opt::Toggle("Timestamps in chat", T::ChatTimestamps),
             Opt::Toggle("Badges in chat", T::ChatBadges),
             Opt::Toggle("Emotes in chat", T::ChatEmotes),
+            Opt::Toggle("Follow raids", T::RaidFollow),
         ],
         SettingsPage::Account => {
             if cx.views.store.signed_in {

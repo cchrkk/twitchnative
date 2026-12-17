@@ -46,6 +46,7 @@ The Live chat page keeps its options in a compact column on the left and a **liv
 | Timestamps in chat | On / Off | Off | Local HH:MM before each message (ticker too). |
 | Badges in chat | On / Off | On | Twitch badges (moderator, subscriber, Prime, ...) before names (ticker too). |
 | Emotes in chat | On / Off | On | Twitch, BTTV, FFZ and 7TV emote pictures; Off shows emote names as text (ticker too). |
+| Follow raids | On / Off | On | When a raid arrives, playback switches to the raiding channel automatically. |
 
 ### Changing chat settings while watching
 

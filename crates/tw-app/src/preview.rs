@@ -21,6 +21,14 @@ pub fn note(login: &str, rect: Rect) {
     }
 }
 
+/// Called when focus lands on anything that is not a live card (category, VOD, sidebar): the
+/// preview must stop at once instead of lingering on the previously focused channel.
+pub fn clear() {
+    if let Ok(mut g) = FOCUSED.lock() {
+        *g = None;
+    }
+}
+
 /// The focused live card, while it is fresh (the card is still drawn each frame).
 pub fn current() -> Option<(String, Rect)> {
     let g = FOCUSED.lock().ok()?;

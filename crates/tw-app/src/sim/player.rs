@@ -83,6 +83,11 @@ impl Player {
         self.phase != Phase::Idle
     }
 
+    /// Live preview: the fake clock is playing and ffmpeg has produced a frame.
+    pub fn preview_ready(&self) -> bool {
+        matches!(self.phase, Phase::Playing) && self.dec.has_frame()
+    }
+
     pub fn is_vod(&self) -> bool {
         !self.live
     }

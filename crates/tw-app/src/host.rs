@@ -684,21 +684,31 @@ impl AppRig {
         let cur = if enabled { crate::preview::current() } else { None };
         match cur {
             Some((login, rect)) => {
-                self.preview_rect = Some(rect);
                 if self.preview_login.as_deref() == Some(login.as_str()) {
+                    // The focused channel is the one being previewed. Only expose the hole and
+                    // video plane once its own picture is playing; while loading (or if it failed)
+                    // the card stays on its snapshot thumbnail instead of a black or stale frame.
+                    self.preview_rect = if self.player.preview_ready() { Some(rect) } else { None };
                     let silent = !self.store.settings.preview_audio;
                     if self.preview_silent != silent {
                         self.preview_silent = silent;
                         self.player.set_silent(silent);
                     }
+                    self.preview_candidate = None;
+                    crate::ui::animating();
                     return;
+                }
+                // Focus moved to a different channel (or this is a new preview): stop the old
+                // playback at once so its last frame can never show over the new card, then
+                // debounce the new one.
+                self.preview_rect = None;
+                if self.preview_login.take().is_some() {
+                    self.player.stop();
+                    self.preview_candidate = None;
                 }
                 if self.preview_candidate.as_ref().is_some_and(|(l, _)| l == &login) {
                     let since = self.preview_candidate.as_ref().map_or(now_ms, |c| c.1);
-                    if now_ms.wrapping_sub(since) >= 500 {
-                        if self.preview_login.take().is_some() {
-                            self.player.stop();
-                        }
+                    if now_ms.wrapping_sub(since) >= 350 {
                         self.preview_candidate = None;
                         self.preview_silent = !self.store.settings.preview_audio;
                         self.player.set_silent(self.preview_silent);
@@ -713,7 +723,7 @@ impl AppRig {
                 }
             }
             None => {
-                if self.preview_candidate.is_some() || self.preview_login.is_some() {
+                if self.preview_candidate.is_some() || self.preview_login.is_some() || self.preview_rect.is_some() {
                     self.preview_candidate = None;
                     self.preview_rect = None;
                     if self.preview_login.take().is_some() && self.playback.is_none() && !self.pip {

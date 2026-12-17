@@ -576,13 +576,19 @@ impl CardSource<TwHost> for CardsSrc<'_> {
     fn overlay(&self, p: Painter, i: usize, tile: &plx_ui::cards::Tile, m: &dyn plx_machine::machine::Measure) {
         let c = &self.cards[i];
         let r = tile.rect;
-        if tile.focused && c.live {
-            if let crate::store::Target::Live { login, .. } = &c.target {
-                // `tile.rect` is in the parent painter's local space (vertical scroll / screen
-                // transitions shift it): store the screen rect so the hole and video plane align
-                // with the drawn card.
-                let (screen_r, _, _) = p.to_screen(r);
-                crate::preview::note(login, screen_r);
+        if tile.focused {
+            if c.live {
+                if let crate::store::Target::Live { login, .. } = &c.target {
+                    // `tile.rect` is in the parent painter's local space (vertical scroll / screen
+                    // transitions shift it): store the screen rect so the hole and video plane align
+                    // with the drawn card.
+                    let (screen_r, _, _) = p.to_screen(r);
+                    crate::preview::note(login, screen_r);
+                } else {
+                    crate::preview::clear();
+                }
+            } else {
+                crate::preview::clear();
             }
         }
         if matches!(c.target, crate::store::Target::Channel { .. }) {

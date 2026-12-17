@@ -31,6 +31,7 @@ enum Ctrl {
     Chat,
     Write,
     Quality,
+    Speed,
     Options,
 }
 
@@ -43,8 +44,19 @@ fn controls(v: &PlayerView, chat_open: bool, can_write: bool) -> Vec<Ctrl> {
         c.push(Ctrl::Write);
     }
     c.push(Ctrl::Quality);
+    if !v.live {
+        c.push(Ctrl::Speed);
+    }
     c.push(Ctrl::Options);
     c
+}
+
+fn speed_label(rate: f32) -> String {
+    if (rate - rate.round()).abs() < 0.01 {
+        format!("{}x", rate.round() as i32)
+    } else {
+        format!("{rate}x")
+    }
 }
 
 const TICKER_GAP: f32 = 30.0;
@@ -296,6 +308,26 @@ impl PlayerScreen {
         self.ticker.borrow().items.iter().any(|it| it.x + it.width > -40.0)
     }
 
+    /// The VOD progress bar hit area (a taller strip around the drawn line) on the HUD.
+    fn progress_rect(&self, cx: &Cx<'_, TwHost>, v: &PlayerView, s: &Settings) -> Rect {
+        let chat_open = cx.views.store.chat.open && v.chat_available;
+        let panel_chat = chat_open && !s.chat_ticker;
+        let vr_arr = crate::player::video_rect(panel_chat, s.chat_overlay, s.chat_right, crate::player::chat_width(s));
+        let vr = Rect::new(vr_arr[0] as f32, vr_arr[1] as f32, vr_arr[2] as f32, vr_arr[3] as f32);
+        let beside = panel_chat && !s.chat_overlay;
+        let cw = if panel_chat { crate::player::chat_width(s) } else { 0.0 };
+        let (hud_x, hud_w) = if beside {
+            (vr.x, vr.w)
+        } else if panel_chat && s.chat_right {
+            (0.0, 1920.0 - cw)
+        } else if panel_chat {
+            (cw, 1920.0 - cw)
+        } else {
+            (0.0, 1920.0)
+        };
+        Rect::new(hud_x + 46.0, 868.0, hud_w - 92.0, 52.0)
+    }
+
     /// Runs a configured remote colour-button action; `Err(())` when the action leaves the player
     /// (mini player), so the caller returns `Handled::No` to pop the screen.
     fn run_remote_action(&mut self, action: &str, v: &PlayerView, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>) -> Result<(), ()> {
@@ -346,6 +378,7 @@ impl PlayerScreen {
             Ctrl::Chat => fx.push(Fx::App(AppFx::ToggleChat)),
             Ctrl::Write => fx.push(Fx::Nav(NavOp::Present(Arg::ChatInput))),
             Ctrl::Quality => fx.push(Fx::Nav(NavOp::Present(Arg::Menu(MenuKind::Quality)))),
+            Ctrl::Speed => fx.push(Fx::App(AppFx::CycleSpeed)),
             Ctrl::Options => fx.push(Fx::Nav(NavOp::Present(Arg::Menu(MenuKind::PlayerOptions)))),
         }
         self.show_hud(cx.views.now_ms);
@@ -501,6 +534,31 @@ impl Machine<TwHost> for PlayerScreen {
                     return Handled::Yes;
                 }
             }
+            // Media transport keys: play/pause, rewind and fast-forward (VOD ±30 s).
+            if *edge == Edge::Down && matches!(key, Key::Other) {
+                let code = if *wcode != 0 { *wcode } else { *sym };
+                match code {
+                    451 if !v.live => {
+                        fx.push(Fx::App(AppFx::SeekBy(30.0)));
+                        self.show_hud(now);
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                        return Handled::Yes;
+                    }
+                    452 if !v.live => {
+                        fx.push(Fx::App(AppFx::SeekBy(-30.0)));
+                        self.show_hud(now);
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                        return Handled::Yes;
+                    }
+                    72 | 415 | 261 | 450 | 19 | 402 => {
+                        fx.push(Fx::App(AppFx::TogglePause));
+                        self.show_hud(now);
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                        return Handled::Yes;
+                    }
+                    _ => {}
+                }
+            }
             // Media / navigation keys only act on their press (and arrow repeats for seeking in the HUD).
             if *edge != Edge::Down && !(*edge == Edge::Repeat && matches!(key, Key::Left | Key::Right)) {
                 return Handled::Yes;
@@ -607,6 +665,20 @@ impl Machine<TwHost> for PlayerScreen {
                 _ => return Handled::Yes,
             }
         }
+        // Scrubbing a past broadcast: drag along the progress bar.
+        if let ScreenEvent::Input(InputEvent { kind: InputKind::Drag { x, y, .. }, .. }) = ev {
+            if !v.live && v.duration_ms > 0 && self.hud_shown(now) && !failed && !ended {
+                let bar = self.progress_rect(cx, v, &cx.views.store.settings);
+                if *y >= bar.y && *y <= bar.y + bar.h {
+                    let frac = ((*x - bar.x) / bar.w).clamp(0.0, 1.0);
+                    let dur = v.duration_ms as f64 / 1000.0;
+                    fx.push(Fx::App(AppFx::SeekTo(frac as f64 * dur)));
+                    self.show_hud(now);
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                }
+                return Handled::Yes;
+            }
+        }
         if let ScreenEvent::Input(InputEvent { kind: InputKind::Click { x, y, .. }, .. }) = ev {
             if failed || ended {
                 return Handled::Yes;
@@ -623,6 +695,18 @@ impl Machine<TwHost> for PlayerScreen {
             }
             self.last_click_ms.set(now);
             self.last_click_xy.set((*x, *y));
+            // Click on the VOD progress bar seeks to that position.
+            if !v.live && v.duration_ms > 0 && self.hud_shown(now) {
+                let bar = self.progress_rect(cx, v, &cx.views.store.settings);
+                if *x >= bar.x && *x <= bar.x + bar.w && *y >= bar.y && *y <= bar.y + bar.h {
+                    let frac = ((*x - bar.x) / bar.w).clamp(0.0, 1.0);
+                    let dur = v.duration_ms as f64 / 1000.0;
+                    fx.push(Fx::App(AppFx::SeekTo(frac as f64 * dur)));
+                    self.show_hud(now);
+                    fx.invalidate(plx_machine::present::Provenance::Input);
+                    return Handled::Yes;
+                }
+            }
             let chat_open = cx.views.store.chat.open && v.chat_available;
             let can_write = v.live && cx.views.store.signed_in;
             let st = &cx.views.store.settings;
@@ -1139,15 +1223,7 @@ impl Screen<TwHost> for PlayerScreen {
             ui::fill(p, Rect::new(0.0, vr.y, vr.x, vr.h), 0.0, bg);
             ui::fill(p, Rect::new(vr.x + vr.w, vr.y, 1920.0 - (vr.x + vr.w), vr.h), 0.0, bg);
         }
-        // Simulator: no video plane exists, so draw a stand-in where the picture would be.
-        #[cfg(windows)]
-        {
-            ui::fill(p, vr, 0.0, [0.075, 0.085, 0.115, 1.0]);
-            if !v.title.is_empty() {
-                ui::text_raw(p, &format!("video \u{00B7} {}", crate::store::fmt_clock_ms(v.position_ms)), vr.x + vr.w / 2.0, vr.y + vr.h / 2.0 - 34.0, 26, [1.0, 1.0, 1.0, 0.45], ui::ALIGN_CENTER, false);
-                ui::text_cut(p, m, &v.title, vr.x + vr.w / 2.0, vr.y + vr.h / 2.0 + 6.0, vr.w - 120.0, 30, [1.0, 1.0, 1.0, 0.62], ui::ALIGN_CENTER, true);
-            }
-        }
+        // Simulator: the decoded video was drawn behind this UI plane before the screen.
         // Chat panel: the chosen side, vertical anchor and height. The ticker draws along the bottom.
         if panel_chat {
             let pa = crate::player::chat_panel_rect(s);
@@ -1293,6 +1369,7 @@ impl Screen<TwHost> for PlayerScreen {
                     }
                     Ctrl::Write => (ui::icon::Kind::Send, crate::i18n::tr("Write").to_string(), 0.0),
                     Ctrl::Quality => (ui::icon::Kind::Expand, crate::i18n::trf("Quality: {}", &[&v.quality]), 0.0),
+                    Ctrl::Speed => (ui::icon::Kind::Play, crate::i18n::trf("Speed: {}", &[&speed_label(v.speed)]), 0.0),
                     Ctrl::Options => (ui::icon::Kind::Gear, crate::i18n::tr("Options").to_string(), 0.0),
                 };
                 let tw = ui::text_width(m, &label, 26, true);

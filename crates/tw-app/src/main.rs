@@ -236,7 +236,7 @@ fn pip_input(inputs: &mut Vec<plx_machine::machine::InputEvent<u32>>, rig: &mut 
 
 /// The mini player drawn over the page after the dispatcher: a transparent hole for the video
 /// plane at the PiP rectangle, its frame, title, progress line and pause / expand / close buttons.
-fn pip_draw(rig: &AppRig, show: bool) {
+fn pip_draw(rig: &mut AppRig, show: bool) {
     if !show || !rig.pip_active() {
         return;
     }
@@ -247,24 +247,10 @@ fn pip_draw(rig: &AppRig, show: bool) {
     plx_gfx::gfx::clip_set(r.x, r.y, r.w, r.h);
     plx_gfx::gfx::frame_clear_through();
     plx_gfx::gfx::clip_clear();
+    #[cfg(windows)]
+    rig.player.draw_video(r);
     let v = &rig.player_view;
     let m = rig.measure();
-    #[cfg(windows)]
-    {
-        ui::fill(p, r, 0.0, [0.06, 0.075, 0.11, 1.0]);
-        ui::text_raw(
-            p,
-            &format!("video \u{00B7} {}", crate::store::fmt_clock_ms(v.position_ms)),
-            r.x + r.w / 2.0,
-            r.y + r.h / 2.0 - 24.0,
-            20,
-            [1.0, 1.0, 1.0, 0.42],
-            ui::ALIGN_CENTER,
-            false,
-        );
-        let title = if v.title.is_empty() { v.channel.clone() } else { v.title.clone() };
-        ui::text_cut(p, m, &title, r.x + r.w / 2.0, r.y + r.h / 2.0 - 2.0, r.w - 32.0, 22, [1.0, 1.0, 1.0, 0.62], ui::ALIGN_CENTER, true);
-    }
     let (bp, be, bc) = pip_buttons(r);
     let status = match &v.phase {
         Phase::Failed(_) => Some(crate::i18n::tr("This video could not be played.")),
@@ -308,19 +294,14 @@ fn pip_draw(rig: &AppRig, show: bool) {
 
 /// The focused-card live preview: punches a transparent hole where the card is so the video plane
 /// underneath shows through, and frames it with a small LIVE / muted badge.
-fn preview_draw(rig: &AppRig) {
+fn preview_draw(rig: &mut AppRig) {
     let Some(r) = rig.preview_rect() else { return };
     let p = plx_ui::Painter::root();
     plx_gfx::gfx::clip_set(r.x, r.y, r.w, r.h);
     plx_gfx::gfx::frame_clear_through();
     plx_gfx::gfx::clip_clear();
     #[cfg(windows)]
-    {
-        ui::fill(p, r, 0.0, [0.07, 0.085, 0.12, 1.0]);
-        ui::text_raw(p, "LIVE preview", r.x + r.w / 2.0, r.y + r.h / 2.0 - 34.0, 24, [1.0, 1.0, 1.0, 0.55], ui::ALIGN_CENTER, true);
-        let who = rig.preview_login_label();
-        ui::text_raw(p, &who, r.x + r.w / 2.0, r.y + r.h / 2.0 + 4.0, 22, [1.0, 1.0, 1.0, 0.40], ui::ALIGN_CENTER, false);
-    }
+    rig.player.draw_video(r);
     let acc = ui::accent();
     let ring = 3.0;
     for q in [
@@ -605,12 +586,19 @@ fn main() {
                     let c = ui::bg_rgb();
                     plx_gfx::gfx::frame_clear(c.0, c.1, c.2);
                 }
+                // Simulator: draw the decoded video behind the player UI (HUD and chat go over it).
+                #[cfg(windows)]
+                if top_name == Some("player") {
+                    if let Some(r) = rig.sim_video_rect(top_name) {
+                        rig.player.draw_video(r);
+                    }
+                }
                 plx_ui::guard(|| {
                     d.draw(&mut rig, true);
                 });
-                pip_draw(&rig, top_name != Some("player") && top_name != Some("chatinput"));
+                pip_draw(&mut rig, top_name != Some("player") && top_name != Some("chatinput"));
                 if top_name != Some("player") && top_name != Some("chatinput") {
-                    preview_draw(&rig);
+                    preview_draw(&mut rig);
                 }
                 #[cfg(windows)]
                 if let Some(r) = remote.as_mut() {

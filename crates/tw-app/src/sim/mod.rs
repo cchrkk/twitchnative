@@ -7,6 +7,7 @@
 
 pub mod gl;
 pub mod shot;
+pub mod video;
 
 /// `%LOCALAPPDATA%\twitchnative`: the data dir (token, accounts, settings) and runtime root.
 pub fn base_dir() -> std::path::PathBuf {

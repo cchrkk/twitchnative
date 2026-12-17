@@ -338,6 +338,9 @@ const IT: &[(&str, &str)] = &[
     ("Installing update…", "Installazione aggiornamento…"),
     ("Update installed", "Aggiornamento installato"),
     ("Update failed: {}", "Aggiornamento fallito: {}"),
+    ("Speed: {}", "Velocità: {}"),
+    ("Playback speed", "Velocità riproduzione"),
+    ("Speed is for past broadcasts and clips only", "La velocità vale solo per dirette passate e clip"),
 ];
 
 /// Translates an English interface string to the current language (or returns it unchanged).

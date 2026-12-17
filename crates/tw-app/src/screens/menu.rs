@@ -41,6 +41,7 @@ enum Act {
     CyclePipCorner,
     CyclePipSize,
     SaveLivePosition,
+    CycleSpeed,
     CycleSleep,
     ReloadPlay,
     ToggleFavorite(Favorite),
@@ -182,6 +183,9 @@ impl MenuScreen {
                 }
                 if pv.live {
                     v.push(row("Save position for the VOD", Act::SaveLivePosition));
+                } else if pv.target.is_some() {
+                    let sp = if (pv.speed - pv.speed.round()).abs() < 0.01 { format!("{}x", pv.speed.round() as i32) } else { format!("{}x", pv.speed) };
+                    v.push(row_val("Playback speed", sp, Act::CycleSpeed));
                 }
                 v.push(row_val("Sleep timer", sleep_value(cx.views.store, cx.views.now_ms), Act::CycleSleep));
                 v.push(row("Reload", Act::ReloadPlay));
@@ -319,6 +323,9 @@ impl MenuScreen {
             Act::SaveLivePosition => {
                 fx.push(Fx::App(AppFx::SaveLiveBookmark));
                 dismiss(fx, self.entry);
+            }
+            Act::CycleSpeed => {
+                fx.push(Fx::App(AppFx::CycleSpeed));
             }
             Act::CycleSleep => {
                 let next = sleep_cycle(cx.views.store, cx.views.now_ms);

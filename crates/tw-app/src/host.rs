@@ -148,6 +148,8 @@ pub enum AppFx {
     SaveLiveBookmark,
     /// Set the playback queue (live channels of the row the opened card came from).
     SetChannelQueue(Vec<PlayArg>, usize),
+    /// Cycle VOD / clip playback speed.
+    CycleSpeed,
 }
 
 /// Worker answers delivered to the screen that asked (`ScreenEvent::Async`).
@@ -179,6 +181,8 @@ pub struct PlayerView {
     pub follow: Option<bool>,
     pub chat_available: bool,
     pub muted: Vec<(f64, f64)>,
+    /// VOD / clip playback speed (1.0 = normal).
+    pub speed: f32,
 }
 
 impl Default for PlayerView {
@@ -203,6 +207,7 @@ impl Default for PlayerView {
             follow: None,
             chat_available: false,
             muted: Vec::new(),
+            speed: 1.0,
         }
     }
 }
@@ -391,8 +396,31 @@ fn make_player(token: Option<&str>, settings: &Settings) -> Player {
     }
     #[cfg(windows)]
     {
-        let _ = (token, settings);
-        Player::new()
+        // The simulator also runs the local HLS proxy so live streams (and hover previews) can
+        // be decoded by the local ffmpeg and drawn in the window.
+        let cfg = tw_core::config::Config::default();
+        let log: tw_core::server::Log = Arc::new(|m| crate::log(m));
+        let mut proxy = None;
+        for port in 8089..8099u16 {
+            match tw_core::server::Proxy::start(tw_core::twitch::Twitch::new(cfg.clone(), None), port, settings.quality_cap, log.clone()) {
+                Ok(p) => {
+                    crate::log(&format!("sim proxy: 127.0.0.1:{port}"));
+                    proxy = Some(p);
+                    break;
+                }
+                Err(e) => crate::log(&format!("sim proxy port {port}: {e:#}")),
+            }
+        }
+        match proxy {
+            Some(p) => {
+                p.set_auth(token.map(str::to_string));
+                Player::with_proxy(p)
+            }
+            None => {
+                crate::log("sim proxy: no free port; live streams will not decode");
+                Player::new()
+            }
+        }
     }
 }
 
@@ -588,6 +616,24 @@ impl AppRig {
         self.preview_active().then_some(self.preview_rect).flatten()
     }
 
+    /// Where the simulator draws decoded video this frame (mini player, hover preview or player).
+    #[cfg(windows)]
+    pub fn sim_video_rect(&self, top_name: Option<&str>) -> Option<plx_ui::Rect> {
+        if self.pip_active() {
+            return Some(self.pip_rect());
+        }
+        if let Some(r) = self.preview_rect() {
+            return Some(r);
+        }
+        if top_name == Some("player") && self.playback.is_some() {
+            let s = &self.store.settings;
+            let chat_on = self.store.chat.open && !s.chat_ticker;
+            let vr = crate::player::video_rect(chat_on, s.chat_overlay, s.chat_right, crate::player::chat_width(s));
+            return Some(plx_ui::Rect::new(vr[0] as f32, vr[1] as f32, vr[2] as f32, vr[3] as f32));
+        }
+        None
+    }
+
     pub fn preview_login_label(&self) -> String {
         self.preview_login.clone().unwrap_or_default()
     }
@@ -703,6 +749,24 @@ impl AppRig {
             self.start_play(from, arg);
             crate::ui::animating();
         }
+    }
+
+    /// VOD / clip speed presets in cycle order.
+    pub const SPEEDS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+    pub fn cycle_speed(&mut self) {
+        let Some(pb) = &self.playback else { return };
+        if pb.arg.kind == PlayKind::Live {
+            self.store.toast(crate::i18n::tr("Speed is for past broadcasts and clips only").to_string(), self.now_ms);
+            return;
+        }
+        let cur = self.player.rate;
+        let i = Self::SPEEDS.iter().position(|r| (r - cur).abs() < 0.01).unwrap_or(2);
+        let next = Self::SPEEDS[(i + 1) % Self::SPEEDS.len()];
+        self.player.set_rate(next);
+        let label = if (next - next.round()).abs() < 0.01 { format!("{}x", next.round() as i32) } else { format!("{next}x") };
+        self.store.toast(crate::i18n::trf("Speed: {}", &[&label]), self.now_ms);
+        ui_wake();
     }
 
     pub fn toggle_chat_side(&mut self) {
@@ -1504,6 +1568,7 @@ impl AppRig {
             follow: pb.follow,
             chat_available: pb.arg.kind != PlayKind::Clip,
             muted: pb.muted.clone(),
+            speed: if live { 1.0 } else { self.player.rate },
         }
     }
 
@@ -1740,6 +1805,7 @@ impl Rig<TwHost> for AppRig {
             AppFx::SwitchChannel(d) => self.switch_channel(d),
             AppFx::ToggleChatSide => self.toggle_chat_side(),
             AppFx::CycleChatLayout => self.cycle_chat_layout(),
+            AppFx::CycleSpeed => self.cycle_speed(),
             AppFx::SaveLiveBookmark => self.save_live_bookmark(),
             AppFx::SetChannelQueue(queue, pos) => {
                 self.channel_queue = queue;

@@ -129,6 +129,8 @@ mod tv {
         seen_breaks: u64,
         saver_name: String,
         pub silent: bool,
+        /// Playback speed for VODs / clips (com.webos.media/setPlayRate).
+        pub rate: f32,
     }
 
     impl Player {
@@ -162,6 +164,7 @@ mod tv {
                 seen_breaks: 0,
                 saver_name: String::new(),
                 silent: false,
+                rate: 1.0,
             }
         }
 
@@ -269,6 +272,7 @@ mod tv {
             self.reloads = 0;
             self.seen_breaks = 0;
             self.generation = self.proxy.switch(login);
+            self.rate = 1.0;
             crate::log(&format!("player: live {login}"));
         }
 
@@ -288,6 +292,7 @@ mod tv {
             self.last_pos_at = None;
             self.phase = Phase::Loading;
             self.load_sent = None;
+            self.rate = 1.0;
             crate::log(&format!("player: {} from {start:.0}s", if hls { "hls" } else { "file" }));
             self.load();
         }
@@ -305,6 +310,19 @@ mod tv {
             if let Some(mid) = &self.media_id {
                 let vol = if silent { 0 } else { 100 };
                 let _ = self.luna.call("luna://com.webos.media/setVolume", &format!(r#"{{"mediaId":"{mid}","volume":{vol}}}"#), TAG_OTHER);
+            }
+        }
+
+        /// VOD / clip playback speed (1x normal, 0.25..=2.0); live streams stay at 1x.
+        pub fn set_rate(&mut self, rate: f32) {
+            let rate = rate.clamp(0.25, 2.0);
+            self.rate = rate;
+            if let Some(mid) = &self.media_id {
+                let _ = self.luna.call(
+                    "luna://com.webos.media/setPlayRate",
+                    &format!(r#"{{"mediaId":"{mid}","playRate":{rate},"audioOutput":true}}"#),
+                    TAG_OTHER,
+                );
             }
         }
 
@@ -401,6 +419,14 @@ mod tv {
                                 let _ = self.luna.call("luna://com.webos.media/notifyForeground", &format!(r#"{{"connectionId":"{mid}"}}"#), TAG_OTHER);
                                 if self.silent {
                                     let _ = self.luna.call("luna://com.webos.media/setVolume", &format!(r#"{{"mediaId":"{mid}","volume":0}}"#), TAG_OTHER);
+                                }
+                                if (self.rate - 1.0).abs() > 0.001 {
+                                    let r = self.rate;
+                                    let _ = self.luna.call(
+                                        "luna://com.webos.media/setPlayRate",
+                                        &format!(r#"{{"mediaId":"{mid}","playRate":{r},"audioOutput":true}}"#),
+                                        TAG_OTHER,
+                                    );
                                 }
                                 let (method, extra) = if self.paused { ("pause", "") } else { ("play", "") };
                                 let _ = self.luna.call(&format!("luna://com.webos.media/{method}"), &format!(r#"{{"mediaId":"{mid}"{extra}}}"#), TAG_OTHER);

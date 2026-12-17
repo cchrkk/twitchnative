@@ -14,6 +14,8 @@ mod input;
 mod paths;
 #[cfg_attr(windows, allow(dead_code))]
 mod player;
+mod preview;
+mod update;
 mod screens;
 mod sdl;
 mod settings;
@@ -182,8 +184,7 @@ fn hide_cursor() {
 fn hide_cursor() {}
 
 /// The mini player's three small buttons along its bottom-right: pause/play, expand, close.
-fn pip_buttons() -> (plx_ui::Rect, plx_ui::Rect, plx_ui::Rect) {
-    let r = ui::PIP_RECT;
+fn pip_buttons(r: plx_ui::Rect) -> (plx_ui::Rect, plx_ui::Rect, plx_ui::Rect) {
     let y = r.y + r.h - 39.0;
     let close = plx_ui::Rect::new(r.x + r.w - 36.0, y, 28.0, 28.0);
     let expand = plx_ui::Rect::new(close.x - 34.0, y, 28.0, 28.0);
@@ -201,8 +202,8 @@ fn pip_input(inputs: &mut Vec<plx_machine::machine::InputEvent<u32>>, rig: &mut 
     if !rig.pip_active() {
         return;
     }
-    let r = ui::PIP_RECT;
-    let (bp, be, bc) = pip_buttons();
+    let r = rig.pip_rect();
+    let (bp, be, bc) = pip_buttons(r);
     let mut expand = false;
     let mut changed = false;
     inputs.retain(|ev| match &ev.kind {
@@ -240,7 +241,7 @@ fn pip_draw(rig: &AppRig, show: bool) {
         return;
     }
     use plx_ui::Rect;
-    let r = ui::PIP_RECT;
+    let r = rig.pip_rect();
     let p = plx_ui::Painter::root();
     // Make the UI plane transparent where the video plane sits (shows through the compositor).
     plx_gfx::gfx::clip_set(r.x, r.y, r.w, r.h);
@@ -264,7 +265,7 @@ fn pip_draw(rig: &AppRig, show: bool) {
         let title = if v.title.is_empty() { v.channel.clone() } else { v.title.clone() };
         ui::text_cut(p, m, &title, r.x + r.w / 2.0, r.y + r.h / 2.0 - 2.0, r.w - 32.0, 22, [1.0, 1.0, 1.0, 0.62], ui::ALIGN_CENTER, true);
     }
-    let (bp, be, bc) = pip_buttons();
+    let (bp, be, bc) = pip_buttons(r);
     let status = match &v.phase {
         Phase::Failed(_) => Some(crate::i18n::tr("This video could not be played.")),
         Phase::Ended => Some(crate::i18n::tr(if v.live { "Stream ended" } else { "Video ended" })),
@@ -303,6 +304,38 @@ fn pip_draw(rig: &AppRig, show: bool) {
         ui::fill(p, bar, 0.0, [1.0, 1.0, 1.0, 0.28]);
         ui::fill(p, Rect::new(bar.x, bar.y, bar.w * share, bar.h), 0.0, acc);
     }
+}
+
+/// The focused-card live preview: punches a transparent hole where the card is so the video plane
+/// underneath shows through, and frames it with a small LIVE / muted badge.
+fn preview_draw(rig: &AppRig) {
+    let Some(r) = rig.preview_rect() else { return };
+    let p = plx_ui::Painter::root();
+    plx_gfx::gfx::clip_set(r.x, r.y, r.w, r.h);
+    plx_gfx::gfx::frame_clear_through();
+    plx_gfx::gfx::clip_clear();
+    #[cfg(windows)]
+    {
+        ui::fill(p, r, 0.0, [0.07, 0.085, 0.12, 1.0]);
+        ui::text_raw(p, "LIVE preview", r.x + r.w / 2.0, r.y + r.h / 2.0 - 34.0, 24, [1.0, 1.0, 1.0, 0.55], ui::ALIGN_CENTER, true);
+        let who = rig.preview_login_label();
+        ui::text_raw(p, &who, r.x + r.w / 2.0, r.y + r.h / 2.0 + 4.0, 22, [1.0, 1.0, 1.0, 0.40], ui::ALIGN_CENTER, false);
+    }
+    let acc = ui::accent();
+    let ring = 3.0;
+    for q in [
+        plx_ui::Rect::new(r.x, r.y, r.w, ring),
+        plx_ui::Rect::new(r.x, r.y + r.h - ring, r.w, ring),
+        plx_ui::Rect::new(r.x, r.y + ring, ring, r.h - 2.0 * ring),
+        plx_ui::Rect::new(r.x + r.w - ring, r.y + ring, ring, r.h - 2.0 * ring),
+    ] {
+        ui::fill(p, q, 0.0, acc);
+    }
+    let label = if rig.preview_audio_on() { crate::i18n::tr("LIVE preview · audio") } else { crate::i18n::tr("LIVE preview · muted") };
+    let w = ui::text_width(rig.measure(), label, 18, true) + 24.0;
+    let badge = plx_ui::Rect::new(r.x + 10.0, r.y + 10.0, w.min(r.w - 20.0), 30.0);
+    ui::fill(p, badge, 8.0, [0.0, 0.0, 0.0, 0.72]);
+    ui::text_raw(p, label, badge.x + 12.0, badge.y + 5.0, 18, ui::WHITE, ui::ALIGN_LEFT, true);
 }
 
 fn main() {
@@ -393,6 +426,8 @@ fn main() {
         let mut prev = 0u32;
         let mut running = true;
         let (mut mouse_down, mut last_wheel) = (false, 0u32);
+        let (mut mouse_down_at, mut mouse_long_sent) = (0u32, false);
+        let mut mouse_down_xy: (f32, f32) = (0.0, 0.0);
         let mut pointer_at: Option<(f32, f32)> = None;
         let (mut edge_v, mut edge_h) = (edge::Glide::default(), edge::Glide::default());
         let (mut cursor_motion_at, mut cursor_hidden) = (0u32, true);
@@ -418,10 +453,14 @@ fn main() {
                     sdl::SDL_MOUSEBUTTONDOWN if ev[16] == 1 => {
                         let (x, y) = input::pointer_xy(&ev);
                         mouse_down = true;
+                        mouse_down_at = now;
+                        mouse_long_sent = false;
+                        mouse_down_xy = (x, y);
                         inputs.push(input::click(x, y, tick));
                     }
                     sdl::SDL_MOUSEBUTTONUP if ev[16] == 1 => {
                         mouse_down = false;
+                        mouse_long_sent = false;
                         inputs.push(input::release(tick));
                     }
                     sdl::SDL_MOUSEWHEEL => {
@@ -456,12 +495,14 @@ fn main() {
                             log("lifecycle: background");
                         }
                         foreground = false;
+                        rig.on_background();
                         wl::release();
                     }
                     sdl::SDL_APP_DIDENTERFOREGROUND => {
                         log("lifecycle: foreground");
                         foreground = true;
                         last_input = now;
+                        rig.on_foreground();
                         wl::grab(win);
                     }
                     _ => {}
@@ -487,9 +528,18 @@ fn main() {
             if !inputs.is_empty() {
                 last_input = now;
             }
+            // Pointer long press in the player: send BACK (same as S0undTV's gesture).
+            if mouse_down && !mouse_long_sent && d.top_screen().map(|s| s.name()) == Some("player") && now.wrapping_sub(mouse_down_at) >= 700 {
+                let still = pointer_at.map_or(true, |(x, y)| (x - mouse_down_xy.0).abs() < 36.0 && (y - mouse_down_xy.1).abs() < 36.0);
+                if still {
+                    mouse_long_sent = true;
+                    inputs.push(input::key_input(0, 482, 1, tick));
+                    inputs.push(input::key_input(0, 482, 0, tick));
+                }
+            }
             pip_input(&mut inputs, &mut rig, &mut d);
             if let Some((x, y)) = pointer_at {
-                if rig.pip_active() && in_rect(x, y, ui::PIP_RECT) {
+                if rig.pip_active() && in_rect(x, y, rig.pip_rect()) {
                     pointer_at = None;
                 }
             }
@@ -559,6 +609,9 @@ fn main() {
                     d.draw(&mut rig, true);
                 });
                 pip_draw(&rig, top_name != Some("player") && top_name != Some("chatinput"));
+                if top_name != Some("player") && top_name != Some("chatinput") {
+                    preview_draw(&rig);
+                }
                 #[cfg(windows)]
                 if let Some(r) = remote.as_mut() {
                     let (mut dw, mut dh) = (0, 0);

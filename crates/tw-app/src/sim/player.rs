@@ -118,6 +118,10 @@ impl Player {
         self.running_since = None;
     }
 
+    pub fn set_silent(&mut self, silent: bool) {
+        self.silent = silent;
+    }
+
     pub fn resume(&mut self) {
         if self.paused {
             self.paused = false;

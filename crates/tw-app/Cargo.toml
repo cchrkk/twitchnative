@@ -26,6 +26,7 @@ tw-core = { path = "../tw-core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
 qrcodegen = "1.8"
 
 # Windows simulator only: PNG screenshots (same crate/version the vendored gfx layer decodes with).

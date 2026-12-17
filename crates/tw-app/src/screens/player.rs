@@ -120,10 +120,13 @@ fn ticker_item(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Me
 
 fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Settings, m: &dyn plx_machine::machine::Measure, own: &str) {
     let sig = 1
-        + ((s.chat_size.min(2) as u64) << 1)
-        + ((s.chat_timestamps as u64) << 4)
-        + ((s.chat_badges as u64) << 5)
-        + ((s.chat_emotes as u64) << 6);
+        + ((s.chat_font_size.min(3) as u64) << 1)
+        + ((s.chat_emote_size.min(2) as u64) << 4)
+        + ((s.chat_timestamps as u64) << 8)
+        + ((s.chat_badges as u64) << 9)
+        + ((s.chat_emotes as u64) << 10)
+        + ((s.chat_deleted_grey as u64) << 11)
+        + ((s.chat_hide_moderated as u64) << 12);
     if sig != cache.sig {
         cache.sig = sig;
         cache.initialized = false;
@@ -199,11 +202,7 @@ fn ticker_sync(cache: &mut TickerCache, chat: &crate::store::ChatView, s: &Setti
 }
 
 fn ticker_bar_rect(s: &Settings) -> Rect {
-    let h = match s.chat_size {
-        0 => 44.0,
-        2 => 58.0,
-        _ => 50.0,
-    };
+    let h = (s.chat_font_px() as f32 * 2.0 + 6.0).clamp(40.0, 86.0);
     Rect::new(0.0, 1080.0 - h, 1920.0, h)
 }
 
@@ -224,6 +223,29 @@ pub struct PlayerScreen {
     live_retry_at: std::cell::Cell<u32>,
     chatopts_focus: std::cell::Cell<usize>,
     chatopts_prev: std::cell::Cell<bool>,
+    /// Last pointer click time/position (double-tap detection) and channel-switch OSD.
+    last_click_ms: std::cell::Cell<u32>,
+    last_click_xy: std::cell::Cell<(f32, f32)>,
+    osd_until: std::cell::Cell<u32>,
+    osd_dir: std::cell::Cell<i8>,
+}
+
+/// Remote colour button: 0 red, 1 green, 2 yellow, 3 blue. WebOS sends wcode 486..489 on the
+/// TV; the simulator (and some firmwares) use wcode/sym 403..406.
+fn color_index(sym: u32, wcode: u32) -> Option<usize> {
+    match wcode {
+        486 | 403 => Some(0),
+        487 | 404 => Some(1),
+        488 | 405 => Some(2),
+        489 | 406 => Some(3),
+        _ => match sym {
+            403 => Some(0),
+            404 => Some(1),
+            405 => Some(2),
+            406 => Some(3),
+            _ => None,
+        },
+    }
 }
 
 fn phase_tag(p: &Phase) -> u8 {
@@ -252,6 +274,10 @@ impl PlayerScreen {
             live_retry_at: std::cell::Cell::new(0),
             chatopts_focus: std::cell::Cell::new(0),
             chatopts_prev: std::cell::Cell::new(false),
+            last_click_ms: std::cell::Cell::new(0),
+            last_click_xy: std::cell::Cell::new((0.0, 0.0)),
+            osd_until: std::cell::Cell::new(0),
+            osd_dir: std::cell::Cell::new(0),
         }
     }
 
@@ -268,6 +294,46 @@ impl PlayerScreen {
     /// True while the ticker has any item on screen or waiting to enter from the right.
     fn ticker_wants_frames(&self) -> bool {
         self.ticker.borrow().items.iter().any(|it| it.x + it.width > -40.0)
+    }
+
+    /// Runs a configured remote colour-button action; `Err(())` when the action leaves the player
+    /// (mini player), so the caller returns `Handled::No` to pop the screen.
+    fn run_remote_action(&mut self, action: &str, v: &PlayerView, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>) -> Result<(), ()> {
+        match action {
+            "chat" => {
+                fx.push(Fx::App(AppFx::ToggleChat));
+            }
+            "chat side" => fx.push(Fx::App(AppFx::ToggleChatSide)),
+            "chat layout" => fx.push(Fx::App(AppFx::CycleChatLayout)),
+            "chat settings" => {
+                if !cx.views.store.chat.open {
+                    fx.push(Fx::App(AppFx::ToggleChat));
+                }
+                fx.push(Fx::App(AppFx::SetChatOptions(true)));
+            }
+            "pause chat" => fx.push(Fx::App(AppFx::ToggleChatPause)),
+            "write" => {
+                if v.live && cx.views.store.signed_in && v.chat_available {
+                    fx.push(Fx::Nav(NavOp::Present(Arg::ChatInput)));
+                } else {
+                    fx.push(Fx::App(AppFx::Toast(crate::i18n::tr("Sign in to write in chat").to_string())));
+                }
+            }
+            "play pause" => fx.push(Fx::App(AppFx::TogglePause)),
+            "quality" => fx.push(Fx::Nav(NavOp::Present(Arg::Menu(MenuKind::Quality)))),
+            "pip" => {
+                if cx.views.store.settings.pip_enabled && v.target.is_some() && matches!(v.phase, Phase::Playing | Phase::Loading) {
+                    self.minimized.set(true);
+                    fx.push(Fx::App(AppFx::EnterPip));
+                    return Err(());
+                }
+                fx.push(Fx::App(AppFx::Toast(crate::i18n::tr("Turn on picture-in-picture while browsing in Settings").to_string())));
+            }
+            "reload" => fx.push(Fx::App(AppFx::ReloadPlay)),
+            _ => {}
+        }
+        crate::ui::animating();
+        Ok(())
     }
 
     fn activate(&mut self, i: usize, v: &PlayerView, cx: &Cx<'_, TwHost>, fx: &mut Effects<'_, TwHost>) {
@@ -344,6 +410,9 @@ impl Machine<TwHost> for PlayerScreen {
                     // Keep ticks coming so the retry below can fire on time.
                     ui::animating();
                 }
+                if (now.wrapping_sub(self.osd_until.get()) as i32) < 0 {
+                    ui::animating();
+                }
                 if dead
                     && matches!(self.arg.kind, crate::store::PlayKind::Live)
                     && self.live_retries.get() < 3
@@ -412,7 +481,26 @@ impl Machine<TwHost> for PlayerScreen {
         }
         let failed = v.phase.failed().is_some();
         let ended = v.phase == Phase::Ended;
-        if let ScreenEvent::Input(InputEvent { kind: InputKind::Key { key, edge, .. }, .. }) = ev {
+        if let ScreenEvent::Input(InputEvent { kind: InputKind::Key { key, sym, wcode, edge, .. }, .. }) = ev {
+            // Remote colour buttons: configurable actions in the player.
+            if *edge == Edge::Down {
+                if let Some(i) = color_index(*sym, *wcode) {
+                    let s = &cx.views.store.settings;
+                    let action = match i {
+                        0 => s.color_red.as_str(),
+                        1 => s.color_green.as_str(),
+                        2 => s.color_yellow.as_str(),
+                        _ => s.color_blue.as_str(),
+                    };
+                    if action != "none" {
+                        if self.run_remote_action(action, v, cx, fx).is_err() {
+                            return Handled::No;
+                        }
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                    }
+                    return Handled::Yes;
+                }
+            }
             // Media / navigation keys only act on their press (and arrow repeats for seeking in the HUD).
             if *edge != Edge::Down && !(*edge == Edge::Repeat && matches!(key, Key::Left | Key::Right)) {
                 return Handled::Yes;
@@ -494,6 +582,18 @@ impl Machine<TwHost> for PlayerScreen {
                     fx.invalidate(plx_machine::present::Provenance::Input);
                     return Handled::Yes;
                 }
+                Key::Left | Key::Right if v.live => {
+                    if cx.views.store.settings.channel_switch {
+                        let dir = if *key == Key::Left { -1 } else { 1 };
+                        fx.push(Fx::App(AppFx::SwitchChannel(dir)));
+                        self.osd_dir.set(dir as i8);
+                        self.osd_until.set(now.wrapping_add(2500));
+                        ui::animating();
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                    }
+                    self.show_hud(now);
+                    return Handled::Yes;
+                }
                 Key::Up | Key::Down if shown => {
                     self.hud_until.set(now.wrapping_sub(1));
                     fx.invalidate(plx_machine::present::Provenance::Input);
@@ -511,6 +611,18 @@ impl Machine<TwHost> for PlayerScreen {
             if failed || ended {
                 return Handled::Yes;
             }
+            // Double tap on the picture / player toggles play / pause (gesture).
+            let (px, py) = self.last_click_xy.get();
+            let prev = self.last_click_ms.get();
+            if prev != 0 && now.wrapping_sub(prev) <= 380 && (*x - px).abs() < 70.0 && (*y - py).abs() < 70.0 {
+                self.last_click_ms.set(0);
+                fx.push(Fx::App(AppFx::TogglePause));
+                self.show_hud(now);
+                fx.invalidate(plx_machine::present::Provenance::Input);
+                return Handled::Yes;
+            }
+            self.last_click_ms.set(now);
+            self.last_click_xy.set((*x, *y));
             let chat_open = cx.views.store.chat.open && v.chat_available;
             let can_write = v.live && cx.views.store.signed_in;
             let st = &cx.views.store.settings;
@@ -671,11 +783,8 @@ fn piece_width(m: &dyn plx_machine::machine::Measure, p: &Piece) -> f32 {
 }
 
 fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::Measure, max_w: f32, own: &str) -> PreparedEntry {
-    let (size, line_h) = match s.chat_size {
-        0 => (21, 27.0),
-        2 => (29, 38.0),
-        _ => (25, 33.0),
-    };
+    let size = s.chat_font_px();
+    let line_h = (size as f32 * 1.32).round();
     let mut toks: Vec<(Piece, f32)> = Vec::new();
     let mut highlight = false;
     match entry {
@@ -684,7 +793,11 @@ fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::
                 toks.push((p, 0.0));
             }
         }
-        ChatEntry::Msg { name, color, badges, parts, ts_ms, action, notice, .. } => {
+        ChatEntry::Msg { name, color, badges, parts, ts_ms, action, notice, deleted, .. } => {
+            // Deleted / moderated messages kept in the list: grey and subdued. The
+            // renderer has no italic face, so "italic" is approximated by the grey,
+            // low-alpha ink and a leading slash marker on the name.
+            let del = *deleted;
             // A message mentioning the signed-in viewer gets the accent treatment.
             if !own.is_empty() && !*notice && !*action {
                 let needle = format!("@{}", own.to_lowercase());
@@ -704,31 +817,42 @@ fn prepare_entry(entry: &ChatEntry, s: &Settings, m: &dyn plx_machine::machine::
                         }
                     }
                 }
-                let name_color = if highlight { ui::accent() } else { [color[0], color[1], color[2], 1.0] };
-                toks.push((Piece::Text { s: format!("{name}{}", if *action { " " } else { ": " }), color: name_color, bold: true, size }, 0.0));
+                let name_color = if del { [0.55, 0.55, 0.60, 0.78] } else if highlight { ui::accent() } else { [color[0], color[1], color[2], 1.0] };
+                let shown_name = if del { format!("/{name}") } else { name.to_string() };
+                toks.push((Piece::Text { s: format!("{shown_name}{}", if *action { " " } else { ": " }), color: name_color, bold: !del, size }, 0.0));
             }
-            let body_color = if *notice { [1.0, 0.84, 0.42, 1.0] } else if *action { [color[0], color[1], color[2], 0.95] } else { [0.94, 0.94, 0.96, 0.96] };
+            let body_color = if del {
+                [0.55, 0.55, 0.60, 0.82]
+            } else if *notice {
+                [1.0, 0.84, 0.42, 1.0]
+            } else if *action {
+                [color[0], color[1], color[2], 0.95]
+            } else {
+                [0.94, 0.94, 0.96, 0.96]
+            };
             for part in parts {
                 use tw_core::chatmsg::Segment as S;
                 match part {
                     S::Text(t) | S::Highlight(t) => {
-                        let c = if matches!(part, S::Highlight(_)) { [0.75, 0.62, 1.0, 1.0] } else { body_color };
+                        let c = if del {
+                            body_color
+                        } else if matches!(part, S::Highlight(_)) {
+                            [0.75, 0.62, 1.0, 1.0]
+                        } else {
+                            body_color
+                        };
                         for p in text_tokens(t, c, false, size) {
                             toks.push((p, 0.0));
                         }
                     }
                     S::Link(t) => {
-                        for p in text_tokens(t, [0.55, 0.72, 1.0, 1.0], false, size) {
+                        for p in text_tokens(t, if del { body_color } else { [0.55, 0.72, 1.0, 1.0] }, false, size) {
                             toks.push((p, 0.0));
                         }
                     }
                     S::Emote(e) => {
                         if s.chat_emotes {
-                            let es = match s.chat_size {
-                                0 => 26.0,
-                                2 => 38.0,
-                                _ => 32.0,
-                            };
+                            let es = s.chat_emote_px();
                             toks.push((Piece::Image { url: e.url.clone(), size: es, rad: 0.0 }, 0.0));
                         } else {
                             toks.push((Piece::Text { s: e.name.clone(), color: body_color, bold: false, size }, 0.0));
@@ -1005,7 +1129,7 @@ impl Screen<TwHost> for PlayerScreen {
         let s = &cx.views.store.settings;
         let chat_open = cx.views.store.chat.open && v.chat_available;
         let panel_chat = chat_open && !s.chat_ticker;
-        let vr_arr = crate::player::video_rect(panel_chat, s.chat_overlay, s.chat_right, s.chat_size);
+        let vr_arr = crate::player::video_rect(panel_chat, s.chat_overlay, s.chat_right, crate::player::chat_width(s));
         let vr = Rect::new(vr_arr[0] as f32, vr_arr[1] as f32, vr_arr[2] as f32, vr_arr[3] as f32);
         let beside = panel_chat && !s.chat_overlay;
         if beside {
@@ -1036,7 +1160,7 @@ impl Screen<TwHost> for PlayerScreen {
             let (lx, ly, lw, lh) = if beside {
                 (vr.x, vr.y, vr.w, vr.h)
             } else if panel_chat {
-                let cw = crate::player::chat_width(s.chat_size);
+                let cw = crate::player::chat_width(s);
                 if s.chat_right {
                     (0.0, 0.0, 1920.0 - cw, 1080.0)
                 } else {
@@ -1082,7 +1206,7 @@ impl Screen<TwHost> for PlayerScreen {
         // 16:9 picture itself when the chat sits beside it.
         let chatopts = cx.views.store.chat_options_open && v.chat_available;
         let shown = self.hud_shown(now) && !chatopts;
-        let cw = if panel_chat { crate::player::chat_width(s.chat_size) } else { 0.0 };
+        let cw = if panel_chat { crate::player::chat_width(s) } else { 0.0 };
         let (hud_x, hud_w) = if beside {
             (vr.x, vr.w)
         } else if panel_chat && s.chat_right {
@@ -1203,6 +1327,24 @@ impl Screen<TwHost> for PlayerScreen {
         if chat_open && s.chat_ticker {
             self.draw_ticker(p, cx, m, s);
         }
+        // Channel switch OSD card (next / previous channel preview while on a live stream).
+        if (now.wrapping_sub(self.osd_until.get()) as i32) < 0 && !chatopts {
+            let dir = self.osd_dir.get();
+            let card = Rect::new(48.0, 760.0, 560.0, 168.0);
+            ui::fill(p, card, 18.0, [0.06, 0.065, 0.085, 0.92]);
+            let acc = ui::accent();
+            p.rring(card, 18.0, 2.0, [acc[0], acc[1], acc[2], 0.95]);
+            let name = if v.channel_name.is_empty() { v.channel.clone() } else { v.channel_name.clone() };
+            let label = crate::i18n::tr(if dir < 0 { "Previous channel" } else { "Next channel" });
+            ui::text_raw(p, label, card.x + 22.0, card.y + 16.0, 20, acc, ui::ALIGN_LEFT, true);
+            common::avatar(p, &v.avatar, &name, Rect::new(card.x + 22.0, card.y + 50.0, 84.0, 84.0));
+            ui::text_cut(p, m, &name, card.x + 122.0, card.y + 48.0, card.w - 142.0, 30, ui::WHITE, ui::ALIGN_LEFT, true);
+            let title = if v.title.is_empty() { v.game.clone() } else { v.title.clone() };
+            ui::text_cut(p, m, &title, card.x + 122.0, card.y + 92.0, card.w - 142.0, 22, ui::DIM, ui::ALIGN_LEFT, false);
+            if !v.game.is_empty() {
+                ui::text_cut(p, m, &v.game, card.x + 122.0, card.y + 124.0, card.w - 142.0, 20, ui::FAINT, ui::ALIGN_LEFT, false);
+            }
+        }
         if chatopts {
             crate::screens::chatoptions::draw(p, m, cx, self.chatopts_focus.get());
         }
@@ -1245,7 +1387,7 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text("STROGOKING2026STROGOKING2026STROGOKING2026".repeat(4))],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         let max_w = 150.0;
         let pe = prepare_entry(&entry, &s, &Fixed, max_w, "");
@@ -1270,7 +1412,7 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text(format!("hello {pasta} tail words"))],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         let max_w = 150.0;
         let pe = prepare_entry(&entry, &s, &Fixed, max_w, "");
@@ -1303,7 +1445,7 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text(format!("m{id}"))],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         let mut chat = crate::store::ChatView::default();
         // Past the 250-entry cap: every push drains the oldest entry from the front.
@@ -1339,7 +1481,7 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text(format!("m{id}"))],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         let mut chat = crate::store::ChatView::default();
         chat.push(msg(1));
@@ -1373,7 +1515,7 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text(text.into())],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         let pe = prepare_entry(&mk("hey @Viewer look at this"), &s, &Fixed, 400.0, "viewer");
         assert!(pe.highlight, "@mention of the signed-in viewer must highlight");

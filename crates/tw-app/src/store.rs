@@ -271,6 +271,33 @@ pub struct Favorite {
     pub avatar: String,
 }
 
+/// A live position saved for the past broadcast of that stream (the archive's resume point).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct LiveBookmark {
+    pub login: String,
+    #[serde(default)]
+    pub channel_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub game: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub thumb: String,
+    /// When the live broadcast started (unix ms), from Twitch's stream createdAt.
+    #[serde(default)]
+    pub stream_started_ms: u64,
+    /// Offset into the broadcast (unix now - stream started) to resume the VOD at.
+    #[serde(default)]
+    pub position_ms: u64,
+    /// The recording video id announced by Twitch while live, when known.
+    #[serde(default)]
+    pub archive_id: Option<String>,
+    #[serde(default)]
+    pub saved_at_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HistoryEntry {
     /// `live`, `vod` or `clip`.
@@ -321,6 +348,8 @@ pub enum ChatEntry {
         action: bool,
         /// System notice (sub, resub, raid, ...): drawn in a highlight colour.
         notice: bool,
+        /// Removed by a moderator (CLEARMSG / clear chat for a user): drawn grey when kept.
+        deleted: bool,
     },
     Info(String),
 }
@@ -414,6 +443,8 @@ pub struct Store {
     pub suggestions_for: String,
     pub favorites: Vec<Favorite>,
     pub history: Vec<HistoryEntry>,
+    /// Live positions saved to resume their past broadcast later.
+    pub live_bookmarks: Vec<LiveBookmark>,
     /// Follow state learned from channel pages and Follow presses: login -> followed.
     pub follow_state: HashMap<String, bool>,
     /// The many-unfollowed toggle? (reserved)
@@ -441,6 +472,7 @@ impl Store {
             suggestions_for: String::new(),
             favorites: Vec::new(),
             history: Vec::new(),
+            live_bookmarks: Vec::new(),
             follow_state: HashMap::new(),
             toast: None,
             chat: ChatView::default(),
@@ -454,6 +486,7 @@ impl Store {
         s.favorites = crate::paths::read_json(FAVORITES_FILE).unwrap_or_default();
         s.history = crate::paths::read_json(HISTORY_FILE).unwrap_or_default();
         s.history.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        s.live_bookmarks = crate::paths::read_json("live-bookmarks.json").unwrap_or_default();
         s
     }
 
@@ -595,6 +628,26 @@ impl Store {
     pub fn save_favorites(&mut self) {
         self.favorites_rev = self.favorites_rev.wrapping_add(1);
         crate::paths::write_json(FAVORITES_FILE, &self.favorites);
+    }
+
+    pub fn save_live_bookmark(&mut self, b: LiveBookmark) {
+        self.live_bookmarks.retain(|x| !x.login.eq_ignore_ascii_case(&b.login));
+        self.live_bookmarks.insert(0, b);
+        self.live_bookmarks.truncate(40);
+        crate::paths::write_json("live-bookmarks.json", &self.live_bookmarks);
+    }
+
+    /// A bookmark matching the past broadcast just opened (same channel and recording id or
+    /// broadcast start within a few minutes). Removed once consumed.
+    pub fn take_live_bookmark(&mut self, login: &str, vod_id: &str, vod_started_ms: u64) -> Option<LiveBookmark> {
+        let i = self.live_bookmarks.iter().position(|b| {
+            b.login.eq_ignore_ascii_case(login)
+                && (b.archive_id.as_deref() == Some(vod_id)
+                    || (b.stream_started_ms > 0 && vod_started_ms > 0 && b.stream_started_ms.abs_diff(vod_started_ms) <= 15 * 60 * 1000))
+        })?;
+        let b = self.live_bookmarks.remove(i);
+        crate::paths::write_json("live-bookmarks.json", &self.live_bookmarks);
+        Some(b)
     }
 
     /// Notes what played/was watched locally; past broadcasts keep their position.
@@ -876,7 +929,7 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text("420 raiders from Viewer10 have joined!".into())],
             ts_ms: 0,
             action: false,
-            notice: true,
+            notice: true,deleted: false,
         };
         assert_eq!(raid_target_login(&raid).as_deref(), Some("viewer10"));
 
@@ -889,7 +942,7 @@ mod tests {
             parts: vec![tw_core::chatmsg::Segment::Text("420 raiders from Viewer10 have joined!".into())],
             ts_ms: 0,
             action: false,
-            notice: false,
+            notice: false,deleted: false,
         };
         assert_eq!(raid_target_login(&plain), None, "only notices can be raids");
         assert_eq!(raid_target_login(&ChatEntry::Info("x".into())), None);

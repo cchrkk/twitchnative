@@ -26,6 +26,7 @@ pub enum SettingsPage {
     Interface,
     Sidebar,
     Chat,
+    Remote,
     Account,
     About,
 }
@@ -138,6 +139,15 @@ pub enum AppFx {
     SendChat(String),
     /// Open or close the in-player chat options panel.
     SetChatOptions(bool),
+    /// Left/Right on a live stream: switch to the previous/next channel of the opened list.
+    SwitchChannel(i32),
+    /// Color-button actions in the player.
+    ToggleChatSide,
+    CycleChatLayout,
+    /// Remember the current live position so the matching past broadcast resumes there.
+    SaveLiveBookmark,
+    /// Set the playback queue (live channels of the row the opened card came from).
+    SetChannelQueue(Vec<PlayArg>, usize),
 }
 
 /// Worker answers delivered to the screen that asked (`ScreenEvent::Async`).
@@ -274,6 +284,7 @@ pub enum Work {
     Follow { login: String, on: bool, result: Result<bool, String> },
     FollowChecked { login: String, following: Option<bool> },
     PlayResolved { gen: u64, result: Result<work::ResolvedPlay, String> },
+    FollowedLive { list: Vec<(String, String, String)> },
 }
 
 struct Playback {
@@ -327,6 +338,21 @@ pub struct AppRig {
     /// Screen that started the current playback (worker replies go there); reused
     /// to restart playback on a raid switch from the rig's own tick.
     play_from: Option<MachineId>,
+    /// Focused-card live preview playback (login, its card rectangle, hover candidate).
+    preview_login: Option<String>,
+    preview_rect: Option<plx_ui::Rect>,
+    preview_candidate: Option<(String, u32)>,
+    preview_silent: bool,
+    /// Live channels of the row the current playback came from; Left/Right walks it.
+    channel_queue: Vec<PlayArg>,
+    channel_pos: usize,
+    /// The stream was paused because the app went to the background.
+    paused_for_background: bool,
+    /// Followed-live notification poll: known live logins, last poll, in-flight flag.
+    notify_seen: std::collections::HashSet<String>,
+    notify_last_ms: u32,
+    notify_busy: bool,
+    notify_primed: bool,
 }
 
 /// Builds the player for this platform. TV: luna-service + the local HLS proxy + the media service.
@@ -393,6 +419,7 @@ impl AppRig {
             }
         };
         let player = make_player(token.as_deref(), &settings);
+        crate::update::start_auto_check();
         let applied_language = settings.language.clone();
         AppRig {
             mounter: Mount,
@@ -414,6 +441,17 @@ impl AppRig {
             chat: None,
             pip: false,
             play_from: None,
+            preview_login: None,
+            preview_rect: None,
+            preview_candidate: None,
+            preview_silent: true,
+            channel_queue: Vec::new(),
+            channel_pos: 0,
+            paused_for_background: false,
+            notify_seen: std::collections::HashSet::new(),
+            notify_last_ms: 0,
+            notify_busy: false,
+            notify_primed: false,
         }
     }
 
@@ -445,6 +483,9 @@ impl AppRig {
         self.store.account_epoch = self.store.account_epoch.wrapping_add(1);
         self.clear_feeds();
         self.store.follow_state.clear();
+        self.notify_seen.clear();
+        self.notify_primed = false;
+        self.notify_last_ms = 0;
         self.store.suggestions.clear();
         self.store.suggestions_for.clear();
         #[cfg(not(windows))]
@@ -534,8 +575,183 @@ impl AppRig {
         self.pip && self.playback.is_some()
     }
 
+    pub fn pip_rect(&self) -> plx_ui::Rect {
+        let s = &self.store.settings;
+        crate::ui::pip_rect(s.pip_corner, s.pip_size)
+    }
+
+    pub fn preview_active(&self) -> bool {
+        self.preview_login.is_some() && self.playback.is_none() && !self.pip
+    }
+
+    pub fn preview_rect(&self) -> Option<plx_ui::Rect> {
+        self.preview_active().then_some(self.preview_rect).flatten()
+    }
+
+    pub fn preview_login_label(&self) -> String {
+        self.preview_login.clone().unwrap_or_default()
+    }
+
+    pub fn preview_audio_on(&self) -> bool {
+        !self.preview_silent
+    }
+
+    fn stop_preview(&mut self) {
+        self.preview_candidate = None;
+        self.preview_rect = None;
+        if self.preview_login.take().is_some() && self.playback.is_none() && !self.pip {
+            self.player.stop();
+            crate::ui::animating();
+        }
+    }
+
+    /// App went to the background: pause the stream so audio/video do not keep running unseen.
+    pub fn on_background(&mut self) {
+        self.stop_preview();
+        if self.playback.is_some() && matches!(self.player.phase, Phase::Playing | Phase::Loading) && !self.player.paused {
+            self.player.pause();
+            self.paused_for_background = true;
+            ui_wake();
+        }
+        if self.preview_login.is_none() && self.playback.is_some() {
+            self.paused_for_background = true;
+        }
+    }
+
+    /// App is in front again: resume a playback that was paused for the background.
+    pub fn on_foreground(&mut self) {
+        if self.paused_for_background {
+            self.paused_for_background = false;
+            if self.playback.is_some() && self.player.paused {
+                self.player.resume();
+                ui_wake();
+            }
+        }
+    }
+
     pub fn measure(&self) -> &dyn plx_machine::machine::Measure {
         &self.measure
+    }
+
+    fn update_preview(&mut self, now_ms: u32) {
+        let enabled = self.store.settings.preview_on_focus && self.playback.is_none() && !self.pip && !self.store.chat_options_open;
+        let cur = if enabled { crate::preview::current() } else { None };
+        match cur {
+            Some((login, rect)) => {
+                self.preview_rect = Some(rect);
+                if self.preview_login.as_deref() == Some(login.as_str()) {
+                    let silent = !self.store.settings.preview_audio;
+                    if self.preview_silent != silent {
+                        self.preview_silent = silent;
+                        self.player.set_silent(silent);
+                    }
+                    return;
+                }
+                if self.preview_candidate.as_ref().is_some_and(|(l, _)| l == &login) {
+                    let since = self.preview_candidate.as_ref().map_or(now_ms, |c| c.1);
+                    if now_ms.wrapping_sub(since) >= 500 {
+                        if self.preview_login.take().is_some() {
+                            self.player.stop();
+                        }
+                        self.preview_candidate = None;
+                        self.preview_silent = !self.store.settings.preview_audio;
+                        self.player.set_silent(self.preview_silent);
+                        #[cfg(not(windows))]
+                        self.player.proxy.set_max_height(480);
+                        self.player.prepare_live(&login);
+                        self.preview_login = Some(login);
+                        crate::ui::animating();
+                    }
+                } else {
+                    self.preview_candidate = Some((login, now_ms));
+                }
+            }
+            None => {
+                if self.preview_candidate.is_some() || self.preview_login.is_some() {
+                    self.preview_candidate = None;
+                    self.preview_rect = None;
+                    if self.preview_login.take().is_some() && self.playback.is_none() && !self.pip {
+                        self.player.stop();
+                        crate::ui::animating();
+                    }
+                }
+            }
+        }
+        if self.preview_candidate.is_some() || self.preview_login.is_some() {
+            // Keep frames coming while hovering/playing so the focused card keeps noting itself
+            // and the preview stops promptly when focus moves elsewhere.
+            crate::ui::animating();
+        }
+    }
+
+    /// Left/Right on a live stream: previous/next channel of the row it was opened from.
+    pub fn switch_channel(&mut self, delta: i32) {
+        if self.channel_queue.len() < 2 {
+            self.store.toast(crate::i18n::tr("No other channels in this row").to_string(), self.now_ms);
+            return;
+        }
+        let cur = self.playback.as_ref().map(|pb| pb.arg.channel.to_lowercase());
+        let pos = self
+            .channel_queue
+            .iter()
+            .position(|a| Some(a.channel.to_lowercase()) == cur)
+            .unwrap_or_else(|| self.channel_pos.min(self.channel_queue.len() - 1));
+        let nxt = (pos as i32 + delta).rem_euclid(self.channel_queue.len() as i32) as usize;
+        self.channel_pos = nxt;
+        let arg = self.channel_queue[nxt].clone();
+        if let Some(from) = self.play_from {
+            self.start_play(from, arg);
+            crate::ui::animating();
+        }
+    }
+
+    pub fn toggle_chat_side(&mut self) {
+        let r = !self.store.settings.chat_right;
+        self.store.settings.chat_right = r;
+        self.store.settings.save();
+        crate::ui::animating();
+    }
+
+    pub fn cycle_chat_layout(&mut self) {
+        let s = &mut self.store.settings;
+        let cur = if s.chat_ticker { 2 } else if s.chat_overlay { 0 } else { 1 };
+        let nxt = (cur + 1) % 3;
+        s.chat_overlay = nxt != 1;
+        s.chat_ticker = nxt == 2;
+        s.save();
+        crate::ui::animating();
+    }
+
+    /// Remembers the current live offset so the matching past broadcast resumes there later.
+    pub fn save_live_bookmark(&mut self) {
+        let Some(pb) = &self.playback else { return };
+        if pb.arg.kind != PlayKind::Live {
+            self.store.toast(crate::i18n::tr("Only available on live streams").to_string(), self.now_ms);
+            return;
+        }
+        let Some(r) = &pb.resolved else {
+            self.store.toast(crate::i18n::tr("Still loading the stream, try again").to_string(), self.now_ms);
+            return;
+        };
+        let now = crate::store::now_unix_ms();
+        if r.live_started_ms == 0 {
+            self.store.toast(crate::i18n::tr("Couldn't read the stream start").to_string(), self.now_ms);
+            return;
+        }
+        let b = crate::store::LiveBookmark {
+            login: pb.arg.channel.to_lowercase(),
+            channel_name: pb.channel_name.clone(),
+            title: pb.title.clone(),
+            game: pb.game.clone(),
+            avatar: pb.avatar.clone(),
+            thumb: pb.arg.thumb.clone(),
+            stream_started_ms: r.live_started_ms,
+            position_ms: now.saturating_sub(r.live_started_ms),
+            archive_id: r.archive_id.clone(),
+            saved_at_ms: now,
+        };
+        self.store.save_live_bookmark(b);
+        self.store.toast(crate::i18n::tr("Position saved: the VOD will resume from here").to_string(), self.now_ms);
     }
 
     /// The playback argument of the mini player, when a video is minimized.
@@ -564,6 +780,10 @@ impl AppRig {
     fn stop_play(&mut self) {
         self.save_play_position();
         self.stop_chat();
+        self.preview_login = None;
+        self.preview_candidate = None;
+        self.preview_rect = None;
+        self.paused_for_background = false;
         self.player.stop();
         self.playback = None;
         self.pip = false;
@@ -623,6 +843,12 @@ impl AppRig {
         }
         match result {
             Ok(r) => {
+                let (arg_kind0, arg_id0, arg_channel0) = self.playback.as_ref().map(|pb| (pb.arg.kind, pb.arg.id.clone(), pb.arg.channel.clone())).unwrap_or((PlayKind::Live, String::new(), String::new()));
+                let bookmark = if arg_kind0 == PlayKind::Vod && self.store.settings.resume_vods {
+                    self.store.take_live_bookmark(&arg_channel0, &arg_id0, r.vod_started_ms)
+                } else {
+                    None
+                };
                 let pb = self.playback.as_mut().unwrap();
                 pb.resolving = false;
                 if !r.title.is_empty() {
@@ -665,7 +891,13 @@ impl AppRig {
                         } else {
                             0.0
                         };
-                        let start = pending.unwrap_or(resume);
+                        // A saved live position for this broadcast wins over the old history point.
+                        let saved_live = bookmark.as_ref().map(|b| b.position_ms as f64 / 1000.0).filter(|p| *p > 10.0 && (r.duration_s == 0 || *p + 30.0 < r.duration_s as f64));
+                        let used_bookmark = pending.is_none() && saved_live.is_some();
+                        let start = pending.unwrap_or_else(|| saved_live.unwrap_or(resume));
+                        if used_bookmark {
+                            self.store.toast(crate::i18n::tr("Resumed from the saved live position").to_string(), self.now_ms);
+                        }
                         let (url, label) = work::pick_vod_url(&r, cap, qpick);
                         let url = self.vod_url_for(&r, &url, qpick, cap);
                         self.player.play_url(&url, true, start);
@@ -905,6 +1137,30 @@ impl AppRig {
             }
         }
 
+        // Focused-card live preview (only while nothing else plays).
+        self.update_preview(now_ms);
+        if crate::update::take_prompt() {
+            let msg = crate::update::status_text();
+            self.store.toast(msg, now_ms);
+        }
+        // Followed channels going live while the app is open: poll every 60 s.
+        if self.store.settings.notify_followed
+            && self.store.signed_in
+            && self.token.is_some()
+            && !self.notify_busy
+            && (self.notify_last_ms == 0 || now_ms.wrapping_sub(self.notify_last_ms) >= 60_000)
+        {
+            self.notify_last_ms = now_ms;
+            self.notify_busy = true;
+            let token = self.token.clone();
+            self.spawn(MachineId::Nav, "followed-live", move || {
+                let tw = work::client(token.as_deref());
+                let list = tw_core::auth::followed_live(&tw, 100)
+                    .map(|v| v.into_iter().map(|s| (s.login, s.title, s.game)).collect())
+                    .unwrap_or_default();
+                Work::FollowedLive { list }
+            });
+        }
         // Playback housekeeping.
         self.player.tick();
         if self.playback.is_some() && self.player.new_break() && self.store.settings.ads_notice {
@@ -955,11 +1211,15 @@ impl AppRig {
         {
             let s = &self.store.settings;
             let r = if self.pip && self.playback.is_some() {
-                let p = crate::ui::PIP_RECT;
+                let p = self.pip_rect();
                 [p.x as i32, p.y as i32, p.w as i32, p.h as i32]
+            } else if let Some(p) = self.preview_rect() {
+                [p.x as i32, p.y as i32, p.w as i32, p.h as i32]
+            } else if self.playback.is_some() {
+                let chat_on = self.store.chat.open && !s.chat_ticker;
+                crate::player::video_rect(chat_on, s.chat_overlay, s.chat_right, crate::player::chat_width(s))
             } else {
-                let chat_on = self.playback.is_some() && self.store.chat.open && !s.chat_ticker;
-                crate::player::video_rect(chat_on, s.chat_overlay, s.chat_right, s.chat_size)
+                [0, 0, 1920, 1080]
             };
             crate::plane::set(r[0], r[1], r[2], r[3]);
         }
@@ -975,6 +1235,11 @@ impl AppRig {
                         // Paused chat drops incoming messages outright (they are not
                         // queued for later), until the viewer resumes it.
                         if self.store.chat.paused {
+                            continue;
+                        }
+                        // Hide moderator / broadcaster messages when requested.
+                        let moderated = matches!(&e, ChatEntry::Msg { badges, .. } if badges.iter().any(|b| b.set_id == "moderator" || b.set_id == "broadcaster" || b.title == "moderator" || b.title == "broadcaster"));
+                        if moderated && self.store.settings.chat_hide_moderated {
                             continue;
                         }
                         let raid = if self.store.settings.raid_follow { crate::store::raid_target_login(&e) } else { None };
@@ -1004,9 +1269,29 @@ impl AppRig {
                         }
                     }
                     chat::Inbound::Clear(id) => {
+                        let grey = self.store.settings.chat_deleted_grey;
+                        let mut mark = |e: &mut ChatEntry, hit: bool| {
+                            if let ChatEntry::Msg { deleted, .. } = e {
+                                if hit {
+                                    *deleted = true;
+                                }
+                            }
+                        };
                         if let Some(login) = id.strip_prefix("user:") {
                             let l = login.to_lowercase();
-                            self.store.chat.entries.retain(|e| !matches!(e, ChatEntry::Msg { login, .. } if login.to_lowercase() == l));
+                            if grey {
+                                for e in self.store.chat.entries.iter_mut() {
+                                    let hit = matches!(e, ChatEntry::Msg { login, .. } if login.to_lowercase() == l);
+                                    mark(e, hit);
+                                }
+                            } else {
+                                self.store.chat.entries.retain(|e| !matches!(e, ChatEntry::Msg { login, .. } if login.to_lowercase() == l));
+                            }
+                        } else if grey {
+                            for e in self.store.chat.entries.iter_mut() {
+                                let hit = matches!(e, ChatEntry::Msg { id: i, .. } if i == &id);
+                                mark(e, hit);
+                            }
                         } else {
                             self.store.chat.entries.retain(|e| !matches!(e, ChatEntry::Msg { id: i, .. } if i == &id));
                         }
@@ -1028,6 +1313,7 @@ impl AppRig {
                             ts_ms: crate::store::now_unix_ms(),
                             action: false,
                             notice: false,
+                            deleted: false,
                         });
                     }
                     chat::Inbound::SendFailed(text) => {
@@ -1054,7 +1340,7 @@ impl AppRig {
                     }
                     match result {
                         Ok(mut data) => {
-                            if key == FeedKey::Section(Section::Home) {
+                            if key == FeedKey::Section(Section::Home) && self.store.settings.home_continue {
                                 let cont = self.store.continue_cards();
                                 if !cont.is_empty() {
                                     data.shelves.insert(0, (crate::i18n::tr("Continue watching").to_string(), cont));
@@ -1140,6 +1426,23 @@ impl AppRig {
                             }
                         }
                     }
+                }
+                Work::FollowedLive { list } => {
+                    self.notify_busy = false;
+                    let now_set: std::collections::HashSet<String> = list.iter().map(|(l, _, _)| l.to_lowercase()).collect();
+                    if !self.notify_primed {
+                        self.notify_primed = true;
+                    } else {
+                        for (login, title, game) in &list {
+                            if !self.notify_seen.contains(&login.to_lowercase()) {
+                                let name = if title.is_empty() { login.clone() } else { title.clone() };
+                                let msg = if game.is_empty() { format!("{login} is live: {name}") } else { format!("{login} is live: {name} · {game}") };
+                                self.store.toast(msg, now_ms);
+                                crate::ui::animating();
+                            }
+                        }
+                    }
+                    self.notify_seen = now_set;
                 }
                 Work::PlayResolved { gen, result } => self.on_play_resolved(gen, result, addr, &mut out),
             }
@@ -1433,6 +1736,14 @@ impl Rig<TwHost> for AppRig {
                 self.store.chat_options_open = open && self.playback.is_some();
                 crate::ui::animating();
                 out.invalidate(plx_machine::present::Provenance::Input);
+            }
+            AppFx::SwitchChannel(d) => self.switch_channel(d),
+            AppFx::ToggleChatSide => self.toggle_chat_side(),
+            AppFx::CycleChatLayout => self.cycle_chat_layout(),
+            AppFx::SaveLiveBookmark => self.save_live_bookmark(),
+            AppFx::SetChannelQueue(queue, pos) => {
+                self.channel_queue = queue;
+                self.channel_pos = pos;
             }
             AppFx::SendChat(text) => {
                 let text: String = text.trim().chars().take(500).collect();

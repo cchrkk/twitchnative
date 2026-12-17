@@ -132,9 +132,20 @@ pub fn chat_open() -> bool {
     CHAT_OPEN.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
-/// The mini player's rectangle (16:9) on the 1920x1080 canvas: bottom-right corner, clear of the
-/// last settings row so the switch there stays visible and clickable.
+/// The default mini player rectangle (16:9) on the 1920x1080 canvas: bottom-right corner.
 pub const PIP_RECT: Rect = Rect::new(1576.0, 876.0, 320.0, 180.0);
+
+/// The mini player rectangle for the chosen corner (0 bottom-right, 1 bottom-left, 2 top-right,
+/// 3 top-left) and size (0 small, 1 medium, 2 large), with a 24 px screen margin.
+pub fn pip_rect(corner: u8, size: u8) -> Rect {
+    let w = [320.0f32, 480.0, 640.0][size.min(2) as usize];
+    let h = (w * 9.0 / 16.0).round();
+    let right = matches!(corner.min(3), 0 | 2);
+    let top = matches!(corner.min(3), 2 | 3);
+    let x = if right { 1920.0 - w - 24.0 } else { 24.0 };
+    let y = if top { 24.0 } else { 1080.0 - h - 24.0 };
+    Rect::new(x, y, w, h)
+}
 
 /// Set by shelf pages (browse / feed) while they show a page-scrolling Stack.
 pub static PAGE_SCROLLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -548,6 +559,11 @@ impl CardSource<TwHost> for CardsSrc<'_> {
     fn overlay(&self, p: Painter, i: usize, tile: &plx_ui::cards::Tile, m: &dyn plx_machine::machine::Measure) {
         let c = &self.cards[i];
         let r = tile.rect;
+        if tile.focused && c.live {
+            if let crate::store::Target::Live { login, .. } = &c.target {
+                crate::preview::note(login, r);
+            }
+        }
         if matches!(c.target, crate::store::Target::Channel { .. }) {
             self.channel_face(p, c, r, m, tile.focused);
         } else if c.thumb.is_empty() {

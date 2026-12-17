@@ -38,6 +38,9 @@ enum Act {
     WriteChat,
     OpenChatOptions,
     TogglePip,
+    CyclePipCorner,
+    CyclePipSize,
+    SaveLivePosition,
     CycleSleep,
     ReloadPlay,
     ToggleFavorite(Favorite),
@@ -177,12 +180,25 @@ impl MenuScreen {
                 if pv.chat_available && pv.live && cx.views.store.chat.open && cx.views.store.signed_in {
                     v.push(row("Write in chat…", Act::WriteChat));
                 }
+                if pv.live {
+                    v.push(row("Save position for the VOD", Act::SaveLivePosition));
+                }
                 v.push(row_val("Sleep timer", sleep_value(cx.views.store, cx.views.now_ms), Act::CycleSleep));
                 v.push(row("Reload", Act::ReloadPlay));
                 v.push(row_val(
                     "Picture-in-picture while browsing",
                     crate::i18n::tr(if s.pip_enabled { "On" } else { "Off" }),
                     Act::TogglePip,
+                ));
+                v.push(row_val(
+                    "Picture-in-picture corner",
+                    crate::i18n::tr(["Bottom right", "Bottom left", "Top right", "Top left"][s.pip_corner.min(3) as usize]),
+                    Act::CyclePipCorner,
+                ));
+                v.push(row_val(
+                    "Picture-in-picture size",
+                    crate::i18n::tr(["Small", "Medium", "Large"][s.pip_size.min(2) as usize]),
+                    Act::CyclePipSize,
                 ));
                 if let Some(t) = &pv.target {
                     if t.kind == PlayKind::Live {
@@ -291,6 +307,18 @@ impl MenuScreen {
             Act::TogglePip => {
                 let on = cx.views.store.settings.pip_enabled;
                 fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut crate::settings::Settings| s.pip_enabled = !on))));
+            }
+            Act::CyclePipCorner => {
+                let cur = cx.views.store.settings.pip_corner;
+                fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut crate::settings::Settings| s.pip_corner = (cur + 1) % 4))));
+            }
+            Act::CyclePipSize => {
+                let cur = cx.views.store.settings.pip_size;
+                fx.push(Fx::App(AppFx::EditSettings(Box::new(move |s: &mut crate::settings::Settings| s.pip_size = (cur + 1) % 3))));
+            }
+            Act::SaveLivePosition => {
+                fx.push(Fx::App(AppFx::SaveLiveBookmark));
+                dismiss(fx, self.entry);
             }
             Act::CycleSleep => {
                 let next = sleep_cycle(cx.views.store, cx.views.now_ms);

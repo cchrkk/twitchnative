@@ -46,6 +46,12 @@ The Live chat page keeps its options in a compact column on the left and a **liv
 | Timestamps in chat | On / Off | Off | Local HH:MM before each message (ticker too). |
 | Badges in chat | On / Off | On | Twitch badges (moderator, subscriber, Prime, ...) before names (ticker too). |
 | Emotes in chat | On / Off | On | Twitch, BTTV, FFZ and 7TV emote pictures; Off shows emote names as text (ticker too). |
+| Chat width | 15 % – 50 % | 23 % | Continuous panel width (Left / Right moves 1 % in the in-player panel and Settings). |
+| Chat panel height | 35 % – 100 % | 100 % | Continuous panel height (in-player panel steps 2 %). |
+| Chat font size | Small / Medium / Large / Extra large | Medium | Text size independent from the emote size. |
+| Emote size | Small / Medium / Large | Medium | Emote picture size independent from the text size. |
+| Grey deleted messages | On / Off | On | Deleted / moderated messages stay in grey (slash marker on the name); Off removes them. |
+| Hide moderator messages | On / Off | Off | Hides messages from moderators and the broadcaster. |
 | Follow raids | On / Off | On | When a raid arrives, playback switches to the raiding channel automatically. |
 
 ### Changing chat settings while watching

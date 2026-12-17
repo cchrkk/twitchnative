@@ -634,14 +634,6 @@ impl AppRig {
         None
     }
 
-    pub fn preview_login_label(&self) -> String {
-        self.preview_login.clone().unwrap_or_default()
-    }
-
-    pub fn preview_audio_on(&self) -> bool {
-        !self.preview_silent
-    }
-
     fn stop_preview(&mut self) {
         self.preview_candidate = None;
         self.preview_rect = None;

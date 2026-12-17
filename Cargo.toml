@@ -9,7 +9,7 @@ members = [
 default-members = ["crates/tw-core", "xtask"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/cchrkk/twitchnative"

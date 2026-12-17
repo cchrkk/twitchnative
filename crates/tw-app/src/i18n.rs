@@ -322,8 +322,6 @@ const IT: &[(&str, &str)] = &[
     ("Turn on picture-in-picture while browsing in Settings", "Attiva il picture-in-picture nei menu dalle Impostazioni"),
     ("Previous channel", "Canale precedente"),
     ("Next channel", "Canale successivo"),
-    ("LIVE preview · no audio", "Anteprima LIVE · senza audio"),
-    ("LIVE preview · audio", "Anteprima LIVE · con audio"),
     ("All Home rows are hidden", "Tutte le righe della Home sono nascoste"),
     ("Turn some on in Settings > Interface.", "Riattivane qualcuna in Impostazioni > Interfaccia."),
     ("Update", "Aggiornamento"),

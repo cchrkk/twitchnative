@@ -312,11 +312,6 @@ fn preview_draw(rig: &mut AppRig) {
     ] {
         ui::fill(p, q, 0.0, acc);
     }
-    let label = if rig.preview_audio_on() { crate::i18n::tr("LIVE preview · audio") } else { crate::i18n::tr("LIVE preview · no audio") };
-    let w = ui::text_width(rig.measure(), label, 18, true) + 24.0;
-    let badge = plx_ui::Rect::new(r.x + 10.0, r.y + 10.0, w.min(r.w - 20.0), 30.0);
-    ui::fill(p, badge, 8.0, [0.0, 0.0, 0.0, 0.72]);
-    ui::text_raw(p, label, badge.x + 12.0, badge.y + 5.0, 18, ui::WHITE, ui::ALIGN_LEFT, true);
 }
 
 fn main() {

@@ -1,6 +1,6 @@
 {
   "id": "io.github.cchrkk.twitchnative",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "vendor": "cchrkk",
   "type": "native",
   "main": "twitchnative",

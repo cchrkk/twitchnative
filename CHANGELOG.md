@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2
+
+- Removed the "LIVE preview · no audio" text badge from the live card preview (only the accent frame remains).
+- Version 0.4.2.
+
 ## 0.4.1
 
 - Live preview on the focused card now aligns with the card (uses the card painter's screen coordinates); preview badge reads "LIVE preview · no audio" / "Anteprima LIVE · senza audio" when muted.
